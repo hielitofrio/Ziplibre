@@ -1,0 +1,6 @@
+{
+  "name": "ZipLibre",
+  "description": "Compresor y extractor de archivos gratis, rápido y privado para ZIP, TAR, TAR.GZ y GZ.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

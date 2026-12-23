@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="shared_archives" path="archives/" />
+    <cache-path name="shared_extracted" path="extracted/" />
+    <files-path name="saved_archives" path="archives/" />
+</paths>

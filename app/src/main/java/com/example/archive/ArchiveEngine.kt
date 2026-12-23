@@ -1,0 +1,1028 @@
+package com.example.archive
+
+import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import net.lingala.zip4j.ZipFile
+import net.lingala.zip4j.exception.ZipException
+import net.lingala.zip4j.model.ZipParameters
+import net.lingala.zip4j.model.enums.AesKeyStrength
+import net.lingala.zip4j.model.enums.CompressionLevel
+import net.lingala.zip4j.model.enums.CompressionMethod
+import net.lingala.zip4j.model.enums.EncryptionMethod
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.UUID
+import java.util.zip.Deflater
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
+
+class WrongPasswordException : Exception("Contraseña incorrecta")
+class UnsupportedFormatException(message: String) : Exception(message)
+
+class ArchiveEngine(private val context: Context) {
+
+    private val archivesDir: File
+        get() = File(context.cacheDir, "archives").apply { mkdirs() }
+
+    private val extractedCacheDir: File
+        get() = File(context.cacheDir, "extracted").apply { mkdirs() }
+
+    suspend fun resolveDocumentItems(uris: List<Uri>): List<SourceItem> = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        uris.mapNotNull { uri ->
+            val info = queryDisplayMeta(uri)
+            val name = info.first.ifBlank { "archivo_${UUID.randomUUID().toString().take(6)}" }
+            val size = info.second
+            val mime = resolver.getType(uri) ?: FormatUtils.guessMimeType(name)
+            SourceItem(
+                id = "${uri}_$name",
+                uri = uri,
+                displayName = name,
+                relativePath = FormatUtils.sanitizeRelativePath(name) ?: name,
+                sizeBytes = size,
+                mimeType = mime,
+                isFromFolder = false
+            )
+        }
+    }
+
+    suspend fun resolveFolderItems(treeUri: Uri): Pair<String, List<SourceItem>> = withContext(Dispatchers.IO) {
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootMeta = queryDocById(treeUri, rootDocId)
+        val rootName = FormatUtils.sanitizeFileName(rootMeta?.first ?: "carpeta")
+        val collected = mutableListOf<SourceItem>()
+        collectTreeChildren(treeUri, rootDocId, rootName, collected)
+        rootName to collected
+    }
+
+    private suspend fun collectTreeChildren(
+        treeUri: Uri,
+        parentDocId: String,
+        parentPath: String,
+        out: MutableList<SourceItem>
+    ) {
+        currentCoroutineContext().ensureActive()
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE
+        )
+        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
+            while (cursor.moveToNext()) {
+                currentCoroutineContext().ensureActive()
+                val docId = cursor.getString(idIdx) ?: continue
+                val name = cursor.getString(nameIdx) ?: "elemento"
+                val mime = cursor.getString(mimeIdx) ?: "application/octet-stream"
+                val size = if (cursor.isNull(sizeIdx)) 0L else cursor.getLong(sizeIdx)
+                val fullRel = FormatUtils.sanitizeRelativePath("$parentPath/$name") ?: name
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    collectTreeChildren(treeUri, docId, fullRel, out)
+                } else {
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    out.add(
+                        SourceItem(
+                            id = docId,
+                            uri = docUri,
+                            displayName = name,
+                            relativePath = fullRel,
+                            sizeBytes = size.coerceAtLeast(0L),
+                            mimeType = mime,
+                            isFromFolder = true
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun compress(
+        items: List<SourceItem>,
+        outputBaseName: String,
+        format: ArchiveFormat,
+        strength: CompressionStrength,
+        password: String,
+        splitOption: SplitOption,
+        onProgress: (CompressionProgress) -> Unit
+    ): CompressionResult = withContext(Dispatchers.IO) {
+        require(items.isNotEmpty()) { "Selecciona al menos un archivo" }
+
+        val startedAt = System.currentTimeMillis()
+        val finalName = FormatUtils.ensureExtension(outputBaseName, format)
+        val outFile = uniqueOutputFile(finalName)
+        val totalBytes = items.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val dedupedItems = deduplicatePaths(items)
+        val tracker = ProgressTracker(
+            title = "Comprimiendo en ${format.label}…",
+            totalBytes = totalBytes,
+            totalItems = dedupedItems.size,
+            onProgress = onProgress
+        )
+
+        try {
+            val volumeFiles: List<File> = when (format) {
+                ArchiveFormat.ZIP -> createZipArchive(
+                    items = dedupedItems,
+                    outFile = outFile,
+                    strength = strength,
+                    password = password,
+                    splitBytes = splitOption.bytes,
+                    tracker = tracker
+                )
+
+                ArchiveFormat.TAR -> {
+                    createTarArchive(dedupedItems, outFile, tracker)
+                    listOf(outFile)
+                }
+
+                ArchiveFormat.TAR_GZ -> {
+                    createTarGzArchive(dedupedItems, outFile, strength, tracker)
+                    listOf(outFile)
+                }
+
+                ArchiveFormat.GZ -> {
+                    createGzArchive(dedupedItems.first(), outFile, strength, tracker)
+                    listOf(outFile)
+                }
+            }
+
+            val totalOutSize = volumeFiles.sumOf { if (it.exists()) it.length() else 0L }
+            val actualInputSize = maxOf(totalBytes, tracker.processedBytes)
+            CompressionResult(
+                primaryFile = outFile,
+                allVolumeFiles = volumeFiles,
+                displayName = outFile.name,
+                format = format,
+                originalSizeBytes = actualInputSize,
+                compressedSizeBytes = totalOutSize,
+                itemCount = if (format == ArchiveFormat.GZ) 1 else dedupedItems.size,
+                isEncrypted = format == ArchiveFormat.ZIP && password.isNotEmpty(),
+                elapsedMillis = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+            )
+        } catch (t: Throwable) {
+            outFile.delete()
+            throw t
+        }
+    }
+
+    private suspend fun createZipArchive(
+        items: List<SourceItem>,
+        outFile: File,
+        strength: CompressionStrength,
+        password: String,
+        splitBytes: Long,
+        tracker: ProgressTracker
+    ): List<File> {
+        val resolver = context.contentResolver
+        val params = ZipParameters().apply {
+            if (strength == CompressionStrength.STORE) {
+                compressionMethod = CompressionMethod.STORE
+            } else {
+                compressionMethod = CompressionMethod.DEFLATE
+                compressionLevel = when (strength) {
+                    CompressionStrength.FAST -> CompressionLevel.FASTEST
+                    CompressionStrength.NORMAL -> CompressionLevel.NORMAL
+                    CompressionStrength.MAXIMUM -> CompressionLevel.MAXIMUM
+                    CompressionStrength.STORE -> CompressionLevel.NO_COMPRESSION
+                }
+            }
+            if (password.isNotEmpty()) {
+                isEncryptFiles = true
+                encryptionMethod = EncryptionMethod.AES
+                aesKeyStrength = AesKeyStrength.KEY_STRENGTH_256
+            }
+        }
+
+        val zipFile = if (password.isNotEmpty()) {
+            ZipFile(outFile, password.toCharArray())
+        } else {
+            ZipFile(outFile)
+        }
+
+        if (splitBytes > 0L) {
+            val stagingDir = File(context.cacheDir, "staging_${UUID.randomUUID()}").apply { mkdirs() }
+            try {
+                items.forEachIndexed { idx, item ->
+                    currentCoroutineContext().ensureActive()
+                    tracker.beginItem(item.displayName, idx)
+                    val safeRel = FormatUtils.sanitizeRelativePath(item.relativePath) ?: item.displayName
+                    val target = File(stagingDir, safeRel)
+                    target.parentFile?.mkdirs()
+                    resolver.openInputStream(item.uri)?.use { input ->
+                        BufferedOutputStream(FileOutputStream(target), BUFFER_SIZE).use { output ->
+                            copyWithProgress(input, output) { tracker.addBytes(it) }
+                        }
+                    } ?: throw IllegalStateException("No se pudo leer ${item.displayName}")
+                }
+                val topChildren = stagingDir.listFiles()?.toList().orEmpty()
+                val files = topChildren.filter { it.isFile }
+                val folders = topChildren.filter { it.isDirectory }
+                if (folders.isNotEmpty() && files.isEmpty() && folders.size == 1) {
+                    zipFile.createSplitZipFileFromFolder(folders.first(), params, true, splitBytes)
+                } else {
+                    val allEntries = stagingDir.walkTopDown().filter { it.isFile }.toList()
+                    zipFile.createSplitZipFile(allEntries, params, true, splitBytes)
+                }
+                return zipFile.splitZipFiles.ifEmpty { listOf(outFile) }
+            } finally {
+                stagingDir.deleteRecursively()
+            }
+        } else {
+            items.forEachIndexed { idx, item ->
+                currentCoroutineContext().ensureActive()
+                tracker.beginItem(item.displayName, idx)
+                val entryParams = ZipParameters(params).apply {
+                    fileNameInZip = FormatUtils.sanitizeRelativePath(item.relativePath) ?: item.displayName
+                }
+                resolver.openInputStream(item.uri)?.use { raw ->
+                    val counted = CountingInputStream(BufferedInputStream(raw, BUFFER_SIZE)) {
+                        tracker.addBytes(it)
+                    }
+                    zipFile.addStream(counted, entryParams)
+                } ?: throw IllegalStateException("No se pudo leer ${item.displayName}")
+            }
+            return listOf(outFile)
+        }
+    }
+
+    private suspend fun createTarArchive(
+        items: List<SourceItem>,
+        outFile: File,
+        tracker: ProgressTracker
+    ) {
+        BufferedOutputStream(FileOutputStream(outFile), BUFFER_SIZE).use { buffered ->
+            writeItemsToTar(items, buffered, tracker)
+        }
+    }
+
+    private suspend fun createTarGzArchive(
+        items: List<SourceItem>,
+        outFile: File,
+        strength: CompressionStrength,
+        tracker: ProgressTracker
+    ) {
+        val level = toDeflaterLevel(strength)
+        LeveledGzipOutputStream(BufferedOutputStream(FileOutputStream(outFile), BUFFER_SIZE), BUFFER_SIZE, level).use { gzip ->
+            BufferedOutputStream(gzip, BUFFER_SIZE).use { buffered ->
+                writeItemsToTar(items, buffered, tracker)
+            }
+        }
+    }
+
+    private suspend fun writeItemsToTar(
+        items: List<SourceItem>,
+        out: OutputStream,
+        tracker: ProgressTracker
+    ) {
+        val writer = TarCodec.TarWriter(out)
+        val resolver = context.contentResolver
+        items.forEachIndexed { idx, item ->
+            currentCoroutineContext().ensureActive()
+            tracker.beginItem(item.displayName, idx)
+            val actualSize = if (item.sizeBytes > 0L) {
+                item.sizeBytes
+            } else {
+                // Unknown SAF size: copy to temp file to know exact TAR header byte length
+                val tmp = File(context.cacheDir, "tar_tmp_${UUID.randomUUID()}")
+                try {
+                    resolver.openInputStream(item.uri)?.use { input ->
+                        FileOutputStream(tmp).use { input.copyTo(it, BUFFER_SIZE) }
+                    }
+                    FileInputStream(tmp).use { input ->
+                        writer.addFile(item.relativePath, tmp.length(), System.currentTimeMillis(), input) {
+                            tracker.addBytes(it)
+                        }
+                    }
+                } finally {
+                    tmp.delete()
+                }
+                return@forEachIndexed
+            }
+
+            resolver.openInputStream(item.uri)?.use { input ->
+                writer.addFile(
+                    relativePath = item.relativePath,
+                    size = actualSize,
+                    lastModifiedMillis = System.currentTimeMillis(),
+                    source = BufferedInputStream(input, BUFFER_SIZE)
+                ) { tracker.addBytes(it) }
+            } ?: throw IllegalStateException("No se pudo leer ${item.displayName}")
+        }
+        writer.finish()
+    }
+
+    private suspend fun createGzArchive(
+        item: SourceItem,
+        outFile: File,
+        strength: CompressionStrength,
+        tracker: ProgressTracker
+    ) {
+        tracker.beginItem(item.displayName, 0)
+        val level = toDeflaterLevel(strength)
+        context.contentResolver.openInputStream(item.uri)?.use { raw ->
+            LeveledGzipOutputStream(BufferedOutputStream(FileOutputStream(outFile), BUFFER_SIZE), BUFFER_SIZE, level).use { gzip ->
+                copyWithProgress(BufferedInputStream(raw, BUFFER_SIZE), gzip) {
+                    tracker.addBytes(it)
+                }
+            }
+        } ?: throw IllegalStateException("No se pudo leer ${item.displayName}")
+    }
+
+    suspend fun openArchiveFromUri(uri: Uri, password: String = ""): OpenedArchiveInfo = withContext(Dispatchers.IO) {
+        val meta = queryDisplayMeta(uri)
+        val displayName = meta.first.ifBlank { "archivo.zip" }
+        val format = ArchiveFormat.detectFromName(displayName)
+            ?: sniffFormat(uri)
+            ?: throw UnsupportedFormatException("Formato no compatible. Usa ZIP, TAR, TAR.GZ o GZ.")
+        val safeName = FormatUtils.sanitizeFileName(displayName)
+        val cachedCopy = File(archivesDir, "open_${System.currentTimeMillis()}_$safeName")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            BufferedOutputStream(FileOutputStream(cachedCopy), BUFFER_SIZE).use { output ->
+                input.copyTo(output, BUFFER_SIZE)
+            }
+        } ?: throw IllegalStateException("No se pudo abrir el archivo seleccionado")
+
+        openLocalArchive(cachedCopy, uri, displayName, format, password)
+    }
+
+    suspend fun openLocalArchive(
+        file: File,
+        sourceUri: Uri? = null,
+        displayName: String = file.name,
+        format: ArchiveFormat? = ArchiveFormat.detectFromName(displayName),
+        password: String = ""
+    ): OpenedArchiveInfo = withContext(Dispatchers.IO) {
+        val resolvedFormat = format ?: sniffFormat(file)
+            ?: throw UnsupportedFormatException("Formato no compatible. Usa ZIP, TAR, TAR.GZ o GZ.")
+
+        when (resolvedFormat) {
+            ArchiveFormat.ZIP -> {
+                val zip = if (password.isNotEmpty()) ZipFile(file, password.toCharArray()) else ZipFile(file)
+                val headers = zip.fileHeaders
+                val entries = headers.map { header ->
+                    val normalized = header.fileName.replace('\\', '/').trimEnd('/')
+                    val name = normalized.substringAfterLast('/', normalized)
+                    ArchiveEntryInfo(
+                        path = if (header.isDirectory) "$normalized/" else normalized,
+                        name = name,
+                        isDirectory = header.isDirectory,
+                        sizeBytes = header.uncompressedSize.coerceAtLeast(0L),
+                        compressedSizeBytes = header.compressedSize.coerceAtLeast(0L),
+                        lastModifiedMillis = header.lastModifiedTimeEpoch.coerceAtLeast(0L),
+                        isEncrypted = header.isEncrypted
+                    )
+                }.sortedWith(compareByDescending<ArchiveEntryInfo> { it.isDirectory }.thenBy { it.path.lowercase() })
+
+                OpenedArchiveInfo(
+                    localFile = file,
+                    sourceUri = sourceUri,
+                    displayName = displayName,
+                    format = ArchiveFormat.ZIP,
+                    archiveSizeBytes = file.length(),
+                    totalUncompressedBytes = entries.filterNot { it.isDirectory }.sumOf { it.sizeBytes },
+                    isEncrypted = entries.any { it.isEncrypted } || zip.isEncrypted,
+                    entries = entries,
+                    activePassword = password
+                )
+            }
+
+            ArchiveFormat.TAR -> readTarArchiveInfo(file, sourceUri, displayName, ArchiveFormat.TAR, compressed = false)
+            ArchiveFormat.TAR_GZ -> readTarArchiveInfo(file, sourceUri, displayName, ArchiveFormat.TAR_GZ, compressed = true)
+            ArchiveFormat.GZ -> {
+                val innerName = FormatUtils.stripArchiveExtension(displayName)
+                OpenedArchiveInfo(
+                    localFile = file,
+                    sourceUri = sourceUri,
+                    displayName = displayName,
+                    format = ArchiveFormat.GZ,
+                    archiveSizeBytes = file.length(),
+                    totalUncompressedBytes = file.length(),
+                    isEncrypted = false,
+                    entries = listOf(
+                        ArchiveEntryInfo(
+                            path = innerName,
+                            name = innerName,
+                            isDirectory = false,
+                            sizeBytes = 0L,
+                            compressedSizeBytes = file.length(),
+                            lastModifiedMillis = file.lastModified(),
+                            isEncrypted = false
+                        )
+                    )
+                )
+            }
+        }
+    }
+
+    private fun readTarArchiveInfo(
+        file: File,
+        sourceUri: Uri?,
+        displayName: String,
+        format: ArchiveFormat,
+        compressed: Boolean
+    ): OpenedArchiveInfo {
+        val entries = mutableListOf<ArchiveEntryInfo>()
+        BufferedInputStream(FileInputStream(file), BUFFER_SIZE).use { raw ->
+            val stream: InputStream = if (compressed) GZIPInputStream(raw, BUFFER_SIZE) else raw
+            stream.use { tarStream ->
+                TarCodec.readEntries(tarStream) { header, _ ->
+                    val normalized = header.name.replace('\\', '/').trimStart('/').trimEnd('/')
+                    if (normalized.isNotEmpty()) {
+                        entries.add(
+                            ArchiveEntryInfo(
+                                path = if (header.isDirectory) "$normalized/" else normalized,
+                                name = normalized.substringAfterLast('/', normalized),
+                                isDirectory = header.isDirectory,
+                                sizeBytes = header.size.coerceAtLeast(0L),
+                                compressedSizeBytes = if (compressed) 0L else header.size.coerceAtLeast(0L),
+                                lastModifiedMillis = header.lastModifiedMillis,
+                                isEncrypted = false
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        val sorted = entries.sortedWith(compareByDescending<ArchiveEntryInfo> { it.isDirectory }.thenBy { it.path.lowercase() })
+        return OpenedArchiveInfo(
+            localFile = file,
+            sourceUri = sourceUri,
+            displayName = displayName,
+            format = format,
+            archiveSizeBytes = file.length(),
+            totalUncompressedBytes = sorted.filterNot { it.isDirectory }.sumOf { it.sizeBytes },
+            isEncrypted = false,
+            entries = sorted
+        )
+    }
+
+    suspend fun extractToTree(
+        archive: OpenedArchiveInfo,
+        destinationTreeUri: Uri,
+        selectedPaths: Set<String>?,
+        password: String,
+        onProgress: (CompressionProgress) -> Unit
+    ): ExtractionResult = withContext(Dispatchers.IO) {
+        val startedAt = System.currentTimeMillis()
+        val destFolderName = queryDocById(destinationTreeUri, DocumentsContract.getTreeDocumentId(destinationTreeUri))?.first
+            ?: "carpeta seleccionada"
+        val subFolderName = FormatUtils.sanitizeFileName(FormatUtils.stripArchiveExtension(archive.displayName))
+        val targetTreeRootDocId = DocumentsContract.getTreeDocumentId(destinationTreeUri)
+        val rootFolderId = if ((selectedPaths == null || selectedPaths.size > 1) && archive.fileCount > 1) {
+            createOrFindDirectory(destinationTreeUri, targetTreeRootDocId, subFolderName)
+        } else {
+            targetTreeRootDocId
+        }
+        val dirCache = mutableMapOf<String, String>("" to rootFolderId)
+        val filterSet = selectedPaths?.map { it.trimEnd('/') }?.toSet()
+        val totalItems = archive.entries.count { !it.isDirectory && shouldExtract(it.path, filterSet) }.coerceAtLeast(1)
+        val totalBytes = archive.entries.filter { !it.isDirectory && shouldExtract(it.path, filterSet) }.sumOf { it.sizeBytes }
+        val tracker = ProgressTracker(
+            title = "Extrayendo ${archive.format.label}…",
+            totalBytes = totalBytes,
+            totalItems = totalItems,
+            onProgress = onProgress
+        )
+
+        var extractedCount = 0
+        when (archive.format) {
+            ArchiveFormat.ZIP -> {
+                val zip = if (password.isNotEmpty()) ZipFile(archive.localFile, password.toCharArray()) else ZipFile(archive.localFile)
+                try {
+                    val headers = zip.fileHeaders
+                    for (header in headers) {
+                        currentCoroutineContext().ensureActive()
+                        if (header.isDirectory) continue
+                        val safeRel = FormatUtils.sanitizeRelativePath(header.fileName) ?: continue
+                        if (!shouldExtract(safeRel, filterSet)) continue
+                        tracker.beginItem(safeRel.substringAfterLast('/'), extractedCount)
+                        val docUri = createTargetDocument(destinationTreeUri, dirCache, safeRel)
+                        zip.getInputStream(header).use { input ->
+                            context.contentResolver.openOutputStream(docUri)?.use { output ->
+                                copyWithProgress(BufferedInputStream(input, BUFFER_SIZE), BufferedOutputStream(output, BUFFER_SIZE)) {
+                                    tracker.addBytes(it)
+                                }
+                            }
+                        }
+                        extractedCount++
+                    }
+                } catch (e: ZipException) {
+                    if (e.type == ZipException.Type.WRONG_PASSWORD) {
+                        throw WrongPasswordException()
+                    }
+                    throw e
+                }
+            }
+
+            ArchiveFormat.TAR, ArchiveFormat.TAR_GZ -> {
+                val job = currentCoroutineContext()[Job]
+                val isGz = archive.format == ArchiveFormat.TAR_GZ
+                BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE).use { raw ->
+                    val tarStream: InputStream = if (isGz) GZIPInputStream(raw, BUFFER_SIZE) else raw
+                    tarStream.use { stream ->
+                        TarCodec.readEntries(stream) { header, dataStream ->
+                            job?.ensureActive()
+                            if (header.isDirectory) return@readEntries
+                            val safeRel = FormatUtils.sanitizeRelativePath(header.name) ?: return@readEntries
+                            if (!shouldExtract(safeRel, filterSet)) return@readEntries
+                            tracker.beginItem(safeRel.substringAfterLast('/'), extractedCount)
+                            val docUri = createTargetDocument(destinationTreeUri, dirCache, safeRel)
+                            context.contentResolver.openOutputStream(docUri)?.use { output ->
+                                copyWithProgressBlocking(
+                                    dataStream,
+                                    BufferedOutputStream(output, BUFFER_SIZE),
+                                    job
+                                ) {
+                                    tracker.addBytes(it)
+                                }
+                            }
+                            extractedCount++
+                        }
+                    }
+                }
+            }
+
+            ArchiveFormat.GZ -> {
+                val outName = FormatUtils.sanitizeFileName(FormatUtils.stripArchiveExtension(archive.displayName))
+                tracker.beginItem(outName, 0)
+                val docUri = createTargetDocument(destinationTreeUri, dirCache, outName)
+                GZIPInputStream(BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE), BUFFER_SIZE).use { input ->
+                    context.contentResolver.openOutputStream(docUri)?.use { output ->
+                        copyWithProgress(input, BufferedOutputStream(output, BUFFER_SIZE)) {
+                            tracker.addBytes(it)
+                        }
+                    }
+                }
+                extractedCount = 1
+            }
+        }
+
+        val label = if (rootFolderId != targetTreeRootDocId) "$destFolderName/$subFolderName" else destFolderName
+        ExtractionResult(
+            archiveName = archive.displayName,
+            extractedFileCount = extractedCount,
+            extractedBytes = tracker.processedBytes,
+            destinationLabel = label,
+            elapsedMillis = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+        )
+    }
+
+    suspend fun extractSingleEntryToCache(
+        archive: OpenedArchiveInfo,
+        entry: ArchiveEntryInfo,
+        password: String
+    ): File = withContext(Dispatchers.IO) {
+        val safeRel = FormatUtils.sanitizeRelativePath(entry.path)
+            ?: throw IllegalArgumentException("Ruta de archivo no válida")
+        val target = File(extractedCacheDir, "${System.currentTimeMillis()}_${safeRel.substringAfterLast('/')}")
+
+        when (archive.format) {
+            ArchiveFormat.ZIP -> {
+                val zip = if (password.isNotEmpty()) ZipFile(archive.localFile, password.toCharArray()) else ZipFile(archive.localFile)
+                val header = zip.fileHeaders.firstOrNull {
+                    FormatUtils.sanitizeRelativePath(it.fileName) == safeRel
+                } ?: throw IllegalStateException("Archivo no encontrado dentro del ZIP")
+                try {
+                    zip.getInputStream(header).use { input ->
+                        BufferedOutputStream(FileOutputStream(target), BUFFER_SIZE).use { output ->
+                            input.copyTo(output, BUFFER_SIZE)
+                        }
+                    }
+                } catch (e: ZipException) {
+                    target.delete()
+                    if (e.type == ZipException.Type.WRONG_PASSWORD) throw WrongPasswordException()
+                    throw e
+                }
+            }
+
+            ArchiveFormat.TAR, ArchiveFormat.TAR_GZ -> {
+                var found = false
+                val isGz = archive.format == ArchiveFormat.TAR_GZ
+                BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE).use { raw ->
+                    val tarStream: InputStream = if (isGz) GZIPInputStream(raw, BUFFER_SIZE) else raw
+                    tarStream.use { stream ->
+                        TarCodec.readEntries(stream) { header, data ->
+                            if (!found && !header.isDirectory && FormatUtils.sanitizeRelativePath(header.name) == safeRel) {
+                                BufferedOutputStream(FileOutputStream(target), BUFFER_SIZE).use { out ->
+                                    data.copyTo(out, BUFFER_SIZE)
+                                }
+                                found = true
+                            }
+                        }
+                    }
+                }
+                if (!found) {
+                    target.delete()
+                    throw IllegalStateException("Archivo no encontrado dentro del contenedor")
+                }
+            }
+
+            ArchiveFormat.GZ -> {
+                GZIPInputStream(BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE), BUFFER_SIZE).use { input ->
+                    BufferedOutputStream(FileOutputStream(target), BUFFER_SIZE).use { output ->
+                        input.copyTo(output, BUFFER_SIZE)
+                    }
+                }
+            }
+        }
+        target
+    }
+
+    suspend fun verifyIntegrity(archive: OpenedArchiveInfo, password: String): IntegrityCheckState =
+        withContext(Dispatchers.IO) {
+            try {
+                when (archive.format) {
+                    ArchiveFormat.ZIP -> {
+                        val zip = if (password.isNotEmpty()) {
+                            ZipFile(archive.localFile, password.toCharArray())
+                        } else {
+                            ZipFile(archive.localFile)
+                        }
+                        if (!zip.isValidZipFile) {
+                            return@withContext IntegrityCheckState.Invalid("Estructura ZIP dañada o incompleta.")
+                        }
+                        val drain = ByteArray(BUFFER_SIZE)
+                        var count = 0
+                        for (header in zip.fileHeaders) {
+                            currentCoroutineContext().ensureActive()
+                            if (header.isDirectory) continue
+                            zip.getInputStream(header).use { input ->
+                                while (input.read(drain) >= 0) {
+                                    currentCoroutineContext().ensureActive()
+                                }
+                            }
+                            count++
+                        }
+                        IntegrityCheckState.Valid(count)
+                    }
+
+                    ArchiveFormat.TAR, ArchiveFormat.TAR_GZ -> {
+                        val job = currentCoroutineContext()[Job]
+                        val drain = ByteArray(BUFFER_SIZE)
+                        var count = 0
+                        val isGz = archive.format == ArchiveFormat.TAR_GZ
+                        BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE).use { raw ->
+                            val stream: InputStream = if (isGz) GZIPInputStream(raw, BUFFER_SIZE) else raw
+                            stream.use { tarStream ->
+                                TarCodec.readEntries(tarStream) { header, data ->
+                                    job?.ensureActive()
+                                    if (!header.isDirectory) {
+                                        while (data.read(drain) >= 0) {
+                                            job?.ensureActive()
+                                        }
+                                        count++
+                                    }
+                                }
+                            }
+                        }
+                        IntegrityCheckState.Valid(count)
+                    }
+
+                    ArchiveFormat.GZ -> {
+                        val drain = ByteArray(BUFFER_SIZE)
+                        GZIPInputStream(BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE), BUFFER_SIZE).use { input ->
+                            while (input.read(drain) >= 0) {
+                                currentCoroutineContext().ensureActive()
+                            }
+                        }
+                        IntegrityCheckState.Valid(1)
+                    }
+                }
+            } catch (e: ZipException) {
+                if (e.type == ZipException.Type.WRONG_PASSWORD) {
+                    IntegrityCheckState.Invalid("Contraseña incorrecta para verificar este ZIP.")
+                } else {
+                    IntegrityCheckState.Invalid(e.localizedMessage ?: "El archivo ZIP está dañado.")
+                }
+            } catch (e: Exception) {
+                IntegrityCheckState.Invalid(e.localizedMessage ?: "No se pudo verificar el archivo.")
+            }
+        }
+
+    suspend fun copyFileToUri(sourceFile: File, destinationUri: Uri) = withContext(Dispatchers.IO) {
+        context.contentResolver.openOutputStream(destinationUri)?.use { output ->
+            BufferedInputStream(FileInputStream(sourceFile), BUFFER_SIZE).use { input ->
+                input.copyTo(BufferedOutputStream(output, BUFFER_SIZE), BUFFER_SIZE)
+            }
+        } ?: throw IllegalStateException("No se pudo guardar en la ubicación elegida")
+    }
+
+    suspend fun copyVolumesToTree(volumeFiles: List<File>, treeUri: Uri): Int = withContext(Dispatchers.IO) {
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+        var saved = 0
+        for (file in volumeFiles) {
+            currentCoroutineContext().ensureActive()
+            val mime = FormatUtils.guessMimeType(file.name)
+            val created = DocumentsContract.createDocument(context.contentResolver, rootDocUri, mime, file.name)
+                ?: throw IllegalStateException("No se pudo crear ${file.name}")
+            copyFileToUri(file, created)
+            saved++
+        }
+        saved
+    }
+
+    private fun shouldExtract(relativePath: String, filterSet: Set<String>?): Boolean {
+        if (filterSet == null) return true
+        val norm = relativePath.trimEnd('/')
+        return filterSet.any { target -> norm == target || norm.startsWith("$target/") }
+    }
+
+    private fun createTargetDocument(
+        treeUri: Uri,
+        dirCache: MutableMap<String, String>,
+        safeRelativePath: String
+    ): Uri {
+        val parts = safeRelativePath.split('/')
+        val fileName = parts.last()
+        var currentKey = ""
+        var parentId = dirCache.getValue("")
+
+        for (i in 0 until parts.size - 1) {
+            val segment = parts[i]
+            val nextKey = if (currentKey.isEmpty()) segment else "$currentKey/$segment"
+            val cached = dirCache[nextKey]
+            parentId = if (cached != null) {
+                cached
+            } else {
+                val created = createOrFindDirectory(treeUri, parentId, segment)
+                dirCache[nextKey] = created
+                created
+            }
+            currentKey = nextKey
+        }
+
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId)
+        val mime = FormatUtils.guessMimeType(fileName)
+        return DocumentsContract.createDocument(context.contentResolver, parentUri, mime, fileName)
+            ?: throw IllegalStateException("No se pudo crear $fileName")
+    }
+
+    private fun createOrFindDirectory(treeUri: Uri, parentDocId: String, name: String): String {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        context.contentResolver.query(
+            childrenUri,
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+            ),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val existingName = cursor.getString(1)
+                val existingMime = cursor.getString(2)
+                if (existingName == name && existingMime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    return cursor.getString(0)
+                }
+            }
+        }
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+        val created = DocumentsContract.createDocument(
+            context.contentResolver,
+            parentUri,
+            DocumentsContract.Document.MIME_TYPE_DIR,
+            name
+        ) ?: throw IllegalStateException("No se pudo crear la carpeta $name")
+        return DocumentsContract.getDocumentId(created)
+    }
+
+    private fun deduplicatePaths(items: List<SourceItem>): List<SourceItem> {
+        val used = mutableSetOf<String>()
+        return items.map { item ->
+            val raw = FormatUtils.sanitizeRelativePath(item.relativePath) ?: item.displayName
+            if (used.add(raw)) {
+                item.copy(relativePath = raw)
+            } else {
+                val dir = raw.substringBeforeLast('/', "")
+                val fileName = raw.substringAfterLast('/')
+                val dot = fileName.lastIndexOf('.')
+                val base = if (dot > 0) fileName.substring(0, dot) else fileName
+                val ext = if (dot > 0) fileName.substring(dot) else ""
+                var counter = 1
+                var candidate: String
+                do {
+                    val numbered = "${base}_$counter$ext"
+                    candidate = if (dir.isEmpty()) numbered else "$dir/$numbered"
+                    counter++
+                } while (!used.add(candidate))
+                item.copy(relativePath = candidate)
+            }
+        }
+    }
+
+    private fun uniqueOutputFile(fileName: String): File {
+        var file = File(archivesDir, fileName)
+        if (!file.exists()) return file
+        val dot = fileName.indexOf('.')
+        val base = if (dot > 0) fileName.substring(0, dot) else fileName
+        val ext = if (dot > 0) fileName.substring(dot) else ""
+        var i = 1
+        while (file.exists()) {
+            file = File(archivesDir, "${base}_$i$ext")
+            i++
+        }
+        return file
+    }
+
+    private fun queryDisplayMeta(uri: Uri): Pair<String, Long> {
+        var name = ""
+        var size = 0L
+        runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) name = cursor.getString(nameIdx)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+                }
+            }
+        }
+        if (name.isBlank()) {
+            name = uri.lastPathSegment?.substringAfterLast('/') ?: ""
+        }
+        return name to size.coerceAtLeast(0L)
+    }
+
+    private fun queryDocById(treeUri: Uri, docId: String): Pair<String, Long>? {
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        return runCatching {
+            context.contentResolver.query(
+                docUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val name = if (!cursor.isNull(0)) cursor.getString(0) else ""
+                    val size = if (!cursor.isNull(1)) cursor.getLong(1) else 0L
+                    name to size
+                } else null
+            }
+        }.getOrNull()
+    }
+
+    private fun sniffFormat(uri: Uri): ArchiveFormat? {
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val header = ByteArray(4)
+                val n = stream.read(header)
+                sniffHeaderBytes(header, n)
+            }
+        }.getOrNull()
+    }
+
+    private fun sniffFormat(file: File): ArchiveFormat? {
+        return runCatching {
+            FileInputStream(file).use { stream ->
+                val header = ByteArray(4)
+                val n = stream.read(header)
+                sniffHeaderBytes(header, n)
+            }
+        }.getOrNull()
+    }
+
+    private fun sniffHeaderBytes(header: ByteArray, read: Int): ArchiveFormat? {
+        if (read >= 2 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()) {
+            return ArchiveFormat.ZIP
+        }
+        if (read >= 2 && header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte()) {
+            return ArchiveFormat.TAR_GZ
+        }
+        return null
+    }
+
+    private fun toDeflaterLevel(strength: CompressionStrength): Int = when (strength) {
+        CompressionStrength.STORE -> Deflater.NO_COMPRESSION
+        CompressionStrength.FAST -> Deflater.BEST_SPEED
+        CompressionStrength.NORMAL -> Deflater.DEFAULT_COMPRESSION
+        CompressionStrength.MAXIMUM -> Deflater.BEST_COMPRESSION
+    }
+
+    private suspend fun copyWithProgress(
+        input: InputStream,
+        output: OutputStream,
+        onBytes: (Long) -> Unit
+    ) {
+        copyWithProgressBlocking(input, output, currentCoroutineContext()[Job], onBytes)
+    }
+
+    private fun copyWithProgressBlocking(
+        input: InputStream,
+        output: OutputStream,
+        job: Job?,
+        onBytes: (Long) -> Unit
+    ) {
+        val buf = ByteArray(BUFFER_SIZE)
+        while (true) {
+            job?.ensureActive()
+            val read = input.read(buf)
+            if (read <= 0) break
+            output.write(buf, 0, read)
+            onBytes(read.toLong())
+        }
+        output.flush()
+    }
+
+    private class LeveledGzipOutputStream(
+        out: OutputStream,
+        bufferSize: Int,
+        level: Int
+    ) : GZIPOutputStream(out, bufferSize) {
+        init {
+            def.setLevel(level)
+        }
+    }
+
+    private class CountingInputStream(
+        delegate: InputStream,
+        private val onBytes: (Long) -> Unit
+    ) : FilterInputStream(delegate) {
+        override fun read(): Int {
+            val b = super.read()
+            if (b >= 0) onBytes(1L)
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) onBytes(n.toLong())
+            return n
+        }
+    }
+
+    private class ProgressTracker(
+        private val title: String,
+        private val totalBytes: Long,
+        private val totalItems: Int,
+        private val onProgress: (CompressionProgress) -> Unit
+    ) {
+        private val startMillis = System.currentTimeMillis()
+        private var lastEmitMillis = 0L
+        private var currentFile = ""
+        private var processedItems = 0
+        var processedBytes = 0L
+            private set
+
+        fun beginItem(fileName: String, index: Int) {
+            currentFile = fileName
+            processedItems = index + 1
+            emit(force = true)
+        }
+
+        fun addBytes(delta: Long) {
+            processedBytes += delta
+            emit(force = false)
+        }
+
+        private fun emit(force: Boolean) {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastEmitMillis < 80L) return
+            lastEmitMillis = now
+            val elapsedSec = ((now - startMillis).coerceAtLeast(1L)) / 1000.0
+            val speed = (processedBytes / elapsedSec).toLong()
+            onProgress(
+                CompressionProgress(
+                    title = title,
+                    currentFile = currentFile,
+                    processedBytes = processedBytes,
+                    totalBytes = totalBytes,
+                    processedItems = processedItems,
+                    totalItems = totalItems,
+                    bytesPerSecond = speed
+                )
+            )
+        }
+    }
+
+    companion object {
+        private const val BUFFER_SIZE = 64 * 1024
+    }
+}

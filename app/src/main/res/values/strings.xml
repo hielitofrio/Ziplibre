@@ -1,0 +1,68 @@
+<resources>
+    <string name="app_name">ZipLibre</string>
+    <string name="app_tagline">100% gratis · Sin anuncios · Local</string>
+    <string name="nav_home">Inicio</string>
+    <string name="nav_compress">Comprimir</string>
+    <string name="nav_extract">Explorar</string>
+    <string name="nav_history">Historial</string>
+
+    <string name="home_hero_title">Comprime y abre archivos al instante</string>
+    <string name="home_hero_subtitle">Rápido, privado y fácil para cualquiera. Compatible con ZIP, TAR, TAR.GZ y GZ.</string>
+    <string name="action_compress_title">Comprimir</string>
+    <string name="action_compress_desc">Archivos o carpetas a ZIP, TAR o GZ</string>
+    <string name="action_extract_title">Descomprimir</string>
+    <string name="action_extract_desc">Abre y extrae archivos comprimidos</string>
+    <string name="quick_pick_files">Elegir archivos</string>
+    <string name="quick_pick_folder">Elegir carpeta</string>
+    <string name="quick_open_archive">Abrir archivo</string>
+    <string name="recent_activity">Actividad reciente</string>
+    <string name="empty_history_title">Aún no hay archivos recientes</string>
+    <string name="empty_history_desc">Comprime tus fotos, documentos o carpetas sin límites, sin anuncios y sin perder calidad.</string>
+    <string name="privacy_badge">Tus archivos nunca salen de tu teléfono</string>
+
+    <string name="compress_screen_title">Crear archivo comprimido</string>
+    <string name="selected_files">Archivos seleccionados</string>
+    <string name="add_files">Añadir archivos</string>
+    <string name="add_folder">Añadir carpeta</string>
+    <string name="clear_all">Limpiar todo</string>
+    <string name="archive_name_label">Nombre del archivo</string>
+    <string name="format_label">Formato</string>
+    <string name="advanced_options">Opciones avanzadas</string>
+    <string name="compression_level_label">Nivel de compresión</string>
+    <string name="encrypt_label">Proteger con contraseña (AES-256)</string>
+    <string name="encrypt_hint">Ideal para documentos privados</string>
+    <string name="password_label">Contraseña</string>
+    <string name="split_label">Dividir en partes</string>
+    <string name="compress_now">Comprimir ahora</string>
+
+    <string name="extract_screen_title">Explorar y descomprimir</string>
+    <string name="open_archive_cta">Elegir archivo comprimido</string>
+    <string name="open_archive_desc">Soporta ZIP, TAR, TAR.GZ, TGZ, GZ, CBZ y JAR</string>
+    <string name="extract_all">Extraer todo</string>
+    <string name="extract_selected">Extraer selección</string>
+    <string name="verify_integrity">Verificar</string>
+    <string name="search_entries">Buscar dentro del archivo…</string>
+    <string name="root_folder">Raíz</string>
+    <string name="password_required_title">Archivo protegido</string>
+    <string name="password_required_desc">Introduce la contraseña para abrir o extraer este archivo ZIP.</string>
+    <string name="wrong_password_error">Contraseña incorrecta. Inténtalo de nuevo.</string>
+
+    <string name="share_action">Compartir</string>
+    <string name="save_to_device">Guardar en dispositivo</string>
+    <string name="inspect_contents">Ver contenido</string>
+    <string name="cancel_action">Cancelar</string>
+    <string name="close_action">Cerrar</string>
+    <string name="confirm_action">Aceptar</string>
+    <string name="delete_action">Eliminar</string>
+    <string name="done_action">Listo</string>
+
+    <string name="history_screen_title">Historial y ajustes</string>
+    <string name="clear_history_title">¿Limpiar historial?</string>
+    <string name="clear_history_desc">Solo se borrará la lista de actividad reciente. Tus archivos guardados no se eliminarán.</string>
+    <string name="settings_title">Preferencias</string>
+    <string name="theme_label">Apariencia</string>
+    <string name="default_format_label">Formato predeterminado</string>
+    <string name="default_level_label">Compresión predeterminada</string>
+    <string name="about_title">Acerca de ZipLibre</string>
+    <string name="about_body">Herramienta gratuita de compresión y extracción de archivos. Sin publicidad, sin suscripciones y sin necesidad de internet.</string>
+</resources>

@@ -523,9 +523,12 @@ class ArchiveEngine(private val context: Context) {
                         tracker.beginItem(safeRel.substringAfterLast('/'), extractedCount)
                         val docUri = createTargetDocument(destinationTreeUri, dirCache, safeRel)
                         zip.getInputStream(header).use { input ->
-                            context.contentResolver.openOutputStream(docUri)?.use { output ->
-                                copyWithProgress(BufferedInputStream(input, BUFFER_SIZE), BufferedOutputStream(output, BUFFER_SIZE)) {
-                                    tracker.addBytes(it)
+                            context.contentResolver.openOutputStream(docUri, "w")?.use { rawOut ->
+                                BufferedOutputStream(rawOut, BUFFER_SIZE).use { output ->
+                                    copyWithProgress(BufferedInputStream(input, BUFFER_SIZE), output) {
+                                        tracker.addBytes(it)
+                                    }
+                                    output.flush()
                                 }
                             }
                         }
@@ -552,13 +555,12 @@ class ArchiveEngine(private val context: Context) {
                             if (!shouldExtract(safeRel, filterSet)) return@readEntries
                             tracker.beginItem(safeRel.substringAfterLast('/'), extractedCount)
                             val docUri = createTargetDocument(destinationTreeUri, dirCache, safeRel)
-                            context.contentResolver.openOutputStream(docUri)?.use { output ->
-                                copyWithProgressBlocking(
-                                    dataStream,
-                                    BufferedOutputStream(output, BUFFER_SIZE),
-                                    job
-                                ) {
-                                    tracker.addBytes(it)
+                            context.contentResolver.openOutputStream(docUri, "w")?.use { rawOut ->
+                                BufferedOutputStream(rawOut, BUFFER_SIZE).use { output ->
+                                    copyWithProgressBlocking(dataStream, output, job) {
+                                        tracker.addBytes(it)
+                                    }
+                                    output.flush()
                                 }
                             }
                             extractedCount++
@@ -572,9 +574,12 @@ class ArchiveEngine(private val context: Context) {
                 tracker.beginItem(outName, 0)
                 val docUri = createTargetDocument(destinationTreeUri, dirCache, outName)
                 GZIPInputStream(BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE), BUFFER_SIZE).use { input ->
-                    context.contentResolver.openOutputStream(docUri)?.use { output ->
-                        copyWithProgress(input, BufferedOutputStream(output, BUFFER_SIZE)) {
-                            tracker.addBytes(it)
+                    context.contentResolver.openOutputStream(docUri, "w")?.use { rawOut ->
+                        BufferedOutputStream(rawOut, BUFFER_SIZE).use { output ->
+                            copyWithProgress(input, output) {
+                                tracker.addBytes(it)
+                            }
+                            output.flush()
                         }
                     }
                 }
@@ -725,9 +730,12 @@ class ArchiveEngine(private val context: Context) {
         }
 
     suspend fun copyFileToUri(sourceFile: File, destinationUri: Uri) = withContext(Dispatchers.IO) {
-        context.contentResolver.openOutputStream(destinationUri)?.use { output ->
-            BufferedInputStream(FileInputStream(sourceFile), BUFFER_SIZE).use { input ->
-                input.copyTo(BufferedOutputStream(output, BUFFER_SIZE), BUFFER_SIZE)
+        context.contentResolver.openOutputStream(destinationUri, "w")?.use { rawOut ->
+            BufferedOutputStream(rawOut, BUFFER_SIZE).use { bufferedOut ->
+                BufferedInputStream(FileInputStream(sourceFile), BUFFER_SIZE).use { input ->
+                    input.copyTo(bufferedOut, BUFFER_SIZE)
+                }
+                bufferedOut.flush()
             }
         } ?: throw IllegalStateException("No se pudo guardar en la ubicación elegida")
     }
@@ -825,17 +833,29 @@ class ArchiveEngine(private val context: Context) {
                 put(MediaStore.Downloads.RELATIVE_PATH, relativeFolder)
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
+            val sourceSize = sourceFile.length()
+            if (sourceSize <= 0L) {
+                throw IllegalStateException("El archivo comprimido quedó vacío antes de guardarse")
+            }
             val resolver = context.contentResolver
             val insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("No se pudo guardar $desiredFileName en Descargas")
             try {
-                resolver.openOutputStream(insertedUri)?.use { output ->
-                    BufferedInputStream(FileInputStream(sourceFile), BUFFER_SIZE).use { input ->
-                        input.copyTo(BufferedOutputStream(output, BUFFER_SIZE), BUFFER_SIZE)
+                var copiedBytes = 0L
+                resolver.openOutputStream(insertedUri, "w")?.use { rawOut ->
+                    BufferedOutputStream(rawOut, BUFFER_SIZE).use { bufferedOut ->
+                        BufferedInputStream(FileInputStream(sourceFile), BUFFER_SIZE).use { input ->
+                            copiedBytes = input.copyTo(bufferedOut, BUFFER_SIZE)
+                        }
+                        bufferedOut.flush()
                     }
                 } ?: throw IllegalStateException("No se pudo abrir flujo de escritura para $desiredFileName")
+                if (copiedBytes <= 0L) {
+                    throw IllegalStateException("No se escribieron datos al guardar $desiredFileName")
+                }
                 val doneValues = ContentValues().apply {
                     put(MediaStore.Downloads.IS_PENDING, 0)
+                    put(MediaStore.Downloads.SIZE, copiedBytes)
                 }
                 resolver.update(insertedUri, doneValues, null, null)
                 val verified = queryMediaStoreEntry(insertedUri, desiredFileName, relativeFolder)
@@ -932,10 +952,20 @@ class ArchiveEngine(private val context: Context) {
             val insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("No se pudo crear $fileName en Descargas")
             try {
-                resolver.openOutputStream(insertedUri)?.use { output ->
-                    copyWithProgressBlocking(input, BufferedOutputStream(output, BUFFER_SIZE), job, onBytes)
+                var writtenBytes = 0L
+                resolver.openOutputStream(insertedUri, "w")?.use { rawOut ->
+                    BufferedOutputStream(rawOut, BUFFER_SIZE).use { bufferedOut ->
+                        copyWithProgressBlocking(input, bufferedOut, job) { delta ->
+                            writtenBytes += delta
+                            onBytes(delta)
+                        }
+                        bufferedOut.flush()
+                    }
                 } ?: throw IllegalStateException("No se pudo escribir $fileName")
-                val doneValues = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                    put(MediaStore.Downloads.SIZE, writtenBytes)
+                }
                 resolver.update(insertedUri, doneValues, null, null)
             } catch (t: Throwable) {
                 resolver.delete(insertedUri, null, null)

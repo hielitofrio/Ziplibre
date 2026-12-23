@@ -45,16 +45,33 @@ object FormatUtils {
 
     fun ensureExtension(name: String, format: ArchiveFormat): String {
         val clean = sanitizeFileName(name)
-        val lower = clean.lowercase()
-        val stripped = when {
-            lower.endsWith(".tar.gz") -> clean.dropLast(7)
-            lower.endsWith(".tgz") -> clean.dropLast(4)
-            lower.endsWith(".zip") -> clean.dropLast(4)
-            lower.endsWith(".tar") -> clean.dropLast(4)
-            lower.endsWith(".gz") -> clean.dropLast(3)
-            else -> clean
-        }.trim().ifBlank { defaultArchiveName() }
-        return "$stripped.${format.extension}"
+        var stripped = clean.trim().trimEnd('.')
+        while (true) {
+            val lower = stripped.lowercase()
+            val next = when {
+                lower.endsWith(".tar.gz") -> stripped.dropLast(7)
+                lower.endsWith(".tgz") -> stripped.dropLast(4)
+                lower.endsWith(".zip") -> stripped.dropLast(4)
+                lower.endsWith(".tar") -> stripped.dropLast(4)
+                lower.endsWith(".gz") -> stripped.dropLast(3)
+                else -> break
+            }.trim().trimEnd('.')
+            stripped = next
+        }
+        val base = stripped.ifBlank { defaultArchiveName() }
+        return "$base.${format.extension}"
+    }
+
+    /** Returns a MediaStore-safe MIME type that preserves the exact file extension. */
+    fun mediaStoreMimeType(fileName: String): String {
+        val lower = fileName.lowercase()
+        return when {
+            lower.endsWith(".tar.gz") || lower.endsWith(".gz") || lower.endsWith(".tgz") -> "application/gzip"
+            lower.endsWith(".tar") -> "application/x-tar"
+            lower.endsWith(".zip") -> "application/zip"
+            lower.contains(Regex("\\.z\\d{2}$")) -> "application/octet-stream"
+            else -> guessMimeType(fileName)
+        }
     }
 
     fun stripArchiveExtension(name: String): String {

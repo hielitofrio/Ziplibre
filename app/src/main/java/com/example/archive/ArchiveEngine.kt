@@ -1,8 +1,12 @@
 package com.example.archive
 
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -166,16 +170,19 @@ class ArchiveEngine(private val context: Context) {
 
             val totalOutSize = volumeFiles.sumOf { if (it.exists()) it.length() else 0L }
             val actualInputSize = maxOf(totalBytes, tracker.processedBytes)
+            val savedInfo = saveVolumesToPublicDownloads(volumeFiles, format)
             CompressionResult(
                 primaryFile = outFile,
                 allVolumeFiles = volumeFiles,
-                displayName = outFile.name,
+                displayName = savedInfo.primaryDisplayName,
                 format = format,
                 originalSizeBytes = actualInputSize,
                 compressedSizeBytes = totalOutSize,
                 itemCount = if (format == ArchiveFormat.GZ) 1 else dedupedItems.size,
                 isEncrypted = format == ArchiveFormat.ZIP && password.isNotEmpty(),
-                elapsedMillis = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                elapsedMillis = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L),
+                savedDisplayPath = savedInfo.displayPath,
+                savedMediaUri = savedInfo.primaryUri?.toString()
             )
         } catch (t: Throwable) {
             outFile.delete()
@@ -731,13 +738,331 @@ class ArchiveEngine(private val context: Context) {
         var saved = 0
         for (file in volumeFiles) {
             currentCoroutineContext().ensureActive()
-            val mime = FormatUtils.guessMimeType(file.name)
+            val mime = FormatUtils.mediaStoreMimeType(file.name)
             val created = DocumentsContract.createDocument(context.contentResolver, rootDocUri, mime, file.name)
                 ?: throw IllegalStateException("No se pudo crear ${file.name}")
             copyFileToUri(file, created)
             saved++
         }
         saved
+    }
+
+    private data class SavedPublicInfo(
+        val primaryDisplayName: String,
+        val displayPath: String,
+        val primaryUri: Uri?
+    )
+
+    private fun saveVolumesToPublicDownloads(
+        volumeFiles: List<File>,
+        format: ArchiveFormat
+    ): SavedPublicInfo {
+        val splitRegex = Regex(".*\\.z\\d{2}$", RegexOption.IGNORE_CASE)
+        var primaryName = FormatUtils.ensureExtension(volumeFiles.first().name, format)
+        var primaryUri: Uri? = null
+        var firstActualPath = "$PUBLIC_DOWNLOAD_PATH_LABEL/$primaryName"
+        var hasMainArchive = false
+
+        volumeFiles.forEach { file ->
+            val isSplitPart = splitRegex.matches(file.name)
+            val targetName = if (isSplitPart) {
+                file.name
+            } else {
+                FormatUtils.ensureExtension(file.name, format)
+            }
+            val saved = saveFileToPublicDownloads(
+                sourceFile = file,
+                desiredFileName = targetName,
+                subDirectory = ""
+            )
+            if (!isSplitPart && !hasMainArchive) {
+                primaryName = saved.fileName
+                primaryUri = saved.uri
+                firstActualPath = saved.displayPath
+                hasMainArchive = true
+            } else if (!hasMainArchive && primaryUri == null) {
+                primaryName = saved.fileName
+                primaryUri = saved.uri
+                firstActualPath = saved.displayPath
+            }
+        }
+
+        val displayPath = if (volumeFiles.size > 1) {
+            "$PUBLIC_DOWNLOAD_PATH_LABEL/$primaryName (+${volumeFiles.size - 1} partes)"
+        } else {
+            firstActualPath
+        }
+        return SavedPublicInfo(
+            primaryDisplayName = primaryName,
+            displayPath = displayPath,
+            primaryUri = primaryUri
+        )
+    }
+
+    private data class SavedEntry(
+        val fileName: String,
+        val displayPath: String,
+        val uri: Uri?
+    )
+
+    private fun saveFileToPublicDownloads(
+        sourceFile: File,
+        desiredFileName: String,
+        subDirectory: String
+    ): SavedEntry {
+        val cleanSub = FormatUtils.sanitizeRelativePath(subDirectory).orEmpty()
+        val relativeFolder = if (cleanSub.isEmpty()) {
+            "$PUBLIC_DOWNLOAD_PATH_LABEL/"
+        } else {
+            "$PUBLIC_DOWNLOAD_PATH_LABEL/$cleanSub/"
+        }
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val mime = FormatUtils.mediaStoreMimeType(desiredFileName)
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, desiredFileName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, relativeFolder)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("No se pudo guardar $desiredFileName en Descargas")
+            try {
+                resolver.openOutputStream(insertedUri)?.use { output ->
+                    BufferedInputStream(FileInputStream(sourceFile), BUFFER_SIZE).use { input ->
+                        input.copyTo(BufferedOutputStream(output, BUFFER_SIZE), BUFFER_SIZE)
+                    }
+                } ?: throw IllegalStateException("No se pudo abrir flujo de escritura para $desiredFileName")
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                resolver.update(insertedUri, doneValues, null, null)
+                val verified = queryMediaStoreEntry(insertedUri, desiredFileName, relativeFolder)
+                SavedEntry(
+                    fileName = verified.first,
+                    displayPath = "${verified.second.trimEnd('/')}/${verified.first}",
+                    uri = insertedUri
+                )
+            } catch (t: Throwable) {
+                resolver.delete(insertedUri, null, null)
+                throw t
+            }
+        } else {
+            val baseDir = File(
+                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir,
+                if (cleanSub.isEmpty()) PUBLIC_DOWNLOAD_SUBDIR else "$PUBLIC_DOWNLOAD_SUBDIR/$cleanSub"
+            ).apply { mkdirs() }
+            var target = File(baseDir, desiredFileName)
+            if (target.exists()) {
+                val dot = desiredFileName.indexOf('.')
+                val base = if (dot > 0) desiredFileName.substring(0, dot) else desiredFileName
+                val ext = if (dot > 0) desiredFileName.substring(dot) else ""
+                var i = 1
+                while (target.exists()) {
+                    target = File(baseDir, "${base}_$i$ext")
+                    i++
+                }
+            }
+            BufferedInputStream(FileInputStream(sourceFile), BUFFER_SIZE).use { input ->
+                BufferedOutputStream(FileOutputStream(target), BUFFER_SIZE).use { output ->
+                    input.copyTo(output, BUFFER_SIZE)
+                }
+            }
+            SavedEntry(
+                fileName = target.name,
+                displayPath = target.absolutePath,
+                uri = Uri.fromFile(target)
+            )
+        }
+    }
+
+    private fun queryMediaStoreEntry(
+        uri: Uri,
+        fallbackName: String,
+        fallbackRelativePath: String
+    ): Pair<String, String> {
+        var name = fallbackName
+        var rel = fallbackRelativePath
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.Downloads.DISPLAY_NAME, MediaStore.Downloads.RELATIVE_PATH),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        if (!cursor.isNull(0)) name = cursor.getString(0)
+                        if (!cursor.isNull(1)) rel = cursor.getString(1)
+                    }
+                }
+            }
+        }
+        return name to rel
+    }
+
+    private fun writeStreamToPublicDownloads(
+        input: InputStream,
+        relativeEntryPath: String,
+        baseSubFolder: String,
+        job: Job?,
+        onBytes: (Long) -> Unit
+    ) {
+        val safeRel = FormatUtils.sanitizeRelativePath(relativeEntryPath) ?: return
+        val fileName = safeRel.substringAfterLast('/')
+        val entryDir = safeRel.substringBeforeLast('/', "")
+        val combinedSub = listOf(baseSubFolder, entryDir).filter { it.isNotBlank() }.joinToString("/")
+        val relativeFolder = if (combinedSub.isEmpty()) {
+            "$PUBLIC_DOWNLOAD_PATH_LABEL/"
+        } else {
+            "$PUBLIC_DOWNLOAD_PATH_LABEL/$combinedSub/"
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val mime = FormatUtils.mediaStoreMimeType(fileName)
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, relativeFolder)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("No se pudo crear $fileName en Descargas")
+            try {
+                resolver.openOutputStream(insertedUri)?.use { output ->
+                    copyWithProgressBlocking(input, BufferedOutputStream(output, BUFFER_SIZE), job, onBytes)
+                } ?: throw IllegalStateException("No se pudo escribir $fileName")
+                val doneValues = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                resolver.update(insertedUri, doneValues, null, null)
+            } catch (t: Throwable) {
+                resolver.delete(insertedUri, null, null)
+                throw t
+            }
+        } else {
+            val baseDir = File(
+                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir,
+                if (combinedSub.isEmpty()) PUBLIC_DOWNLOAD_SUBDIR else "$PUBLIC_DOWNLOAD_SUBDIR/$combinedSub"
+            ).apply { mkdirs() }
+            val target = File(baseDir, fileName)
+            BufferedOutputStream(FileOutputStream(target), BUFFER_SIZE).use { output ->
+                copyWithProgressBlocking(input, output, job, onBytes)
+            }
+        }
+    }
+
+    suspend fun extractToPublicDownloads(
+        archive: OpenedArchiveInfo,
+        selectedPaths: Set<String>?,
+        password: String,
+        onProgress: (CompressionProgress) -> Unit
+    ): ExtractionResult = withContext(Dispatchers.IO) {
+        val startedAt = System.currentTimeMillis()
+        val job = currentCoroutineContext()[Job]
+        val subFolderName = if ((selectedPaths == null || selectedPaths.size > 1) && archive.fileCount > 1) {
+            FormatUtils.sanitizeFileName(FormatUtils.stripArchiveExtension(archive.displayName))
+        } else {
+            ""
+        }
+        val filterSet = selectedPaths?.map { it.trimEnd('/') }?.toSet()
+        val totalItems = archive.entries.count { !it.isDirectory && shouldExtract(it.path, filterSet) }.coerceAtLeast(1)
+        val totalBytes = archive.entries.filter { !it.isDirectory && shouldExtract(it.path, filterSet) }.sumOf { it.sizeBytes }
+        val tracker = ProgressTracker(
+            title = "Extrayendo en Descargas…",
+            totalBytes = totalBytes,
+            totalItems = totalItems,
+            onProgress = onProgress
+        )
+
+        var extractedCount = 0
+        when (archive.format) {
+            ArchiveFormat.ZIP -> {
+                val zip = if (password.isNotEmpty()) ZipFile(archive.localFile, password.toCharArray()) else ZipFile(archive.localFile)
+                try {
+                    for (header in zip.fileHeaders) {
+                        job?.ensureActive()
+                        if (header.isDirectory) continue
+                        val safeRel = FormatUtils.sanitizeRelativePath(header.fileName) ?: continue
+                        if (!shouldExtract(safeRel, filterSet)) continue
+                        tracker.beginItem(safeRel.substringAfterLast('/'), extractedCount)
+                        zip.getInputStream(header).use { input ->
+                            writeStreamToPublicDownloads(
+                                input = BufferedInputStream(input, BUFFER_SIZE),
+                                relativeEntryPath = safeRel,
+                                baseSubFolder = subFolderName,
+                                job = job,
+                                onBytes = { tracker.addBytes(it) }
+                            )
+                        }
+                        extractedCount++
+                    }
+                } catch (e: ZipException) {
+                    if (e.type == ZipException.Type.WRONG_PASSWORD) {
+                        throw WrongPasswordException()
+                    }
+                    throw e
+                }
+            }
+
+            ArchiveFormat.TAR, ArchiveFormat.TAR_GZ -> {
+                val isGz = archive.format == ArchiveFormat.TAR_GZ
+                BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE).use { raw ->
+                    val tarStream: InputStream = if (isGz) GZIPInputStream(raw, BUFFER_SIZE) else raw
+                    tarStream.use { stream ->
+                        TarCodec.readEntries(stream) { header, dataStream ->
+                            job?.ensureActive()
+                            if (header.isDirectory) return@readEntries
+                            val safeRel = FormatUtils.sanitizeRelativePath(header.name) ?: return@readEntries
+                            if (!shouldExtract(safeRel, filterSet)) return@readEntries
+                            tracker.beginItem(safeRel.substringAfterLast('/'), extractedCount)
+                            writeStreamToPublicDownloads(
+                                input = dataStream,
+                                relativeEntryPath = safeRel,
+                                baseSubFolder = subFolderName,
+                                job = job,
+                                onBytes = { tracker.addBytes(it) }
+                            )
+                            extractedCount++
+                        }
+                    }
+                }
+            }
+
+            ArchiveFormat.GZ -> {
+                val outName = FormatUtils.sanitizeFileName(FormatUtils.stripArchiveExtension(archive.displayName))
+                tracker.beginItem(outName, 0)
+                GZIPInputStream(BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE), BUFFER_SIZE).use { input ->
+                    writeStreamToPublicDownloads(
+                        input = input,
+                        relativeEntryPath = outName,
+                        baseSubFolder = subFolderName,
+                        job = job,
+                        onBytes = { tracker.addBytes(it) }
+                    )
+                }
+                extractedCount = 1
+            }
+        }
+
+        val label = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (subFolderName.isEmpty()) PUBLIC_DOWNLOAD_PATH_LABEL else "$PUBLIC_DOWNLOAD_PATH_LABEL/$subFolderName"
+        } else {
+            val baseDir = File(
+                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir,
+                if (subFolderName.isEmpty()) PUBLIC_DOWNLOAD_SUBDIR else "$PUBLIC_DOWNLOAD_SUBDIR/$subFolderName"
+            )
+            baseDir.absolutePath
+        }
+
+        ExtractionResult(
+            archiveName = archive.displayName,
+            extractedFileCount = extractedCount,
+            extractedBytes = tracker.processedBytes,
+            destinationLabel = label,
+            elapsedMillis = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+        )
     }
 
     private fun shouldExtract(relativePath: String, filterSet: Set<String>?): Boolean {
@@ -1024,5 +1349,8 @@ class ArchiveEngine(private val context: Context) {
 
     companion object {
         private const val BUFFER_SIZE = 64 * 1024
+        const val PUBLIC_DOWNLOAD_SUBDIR = "ZipLibre"
+        val PUBLIC_DOWNLOAD_PATH_LABEL: String
+            get() = "${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_DOWNLOAD_SUBDIR"
     }
 }

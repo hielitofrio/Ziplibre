@@ -303,9 +303,7 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
                         entryCount = result.itemCount,
                         isEncrypted = result.isEncrypted,
                         localPath = result.primaryFile.absolutePath,
-                        destinationLabel = if (result.allVolumeFiles.size > 1) {
-                            "${result.allVolumeFiles.size} partes"
-                        } else "Guardado en ZipLibre"
+                        destinationLabel = result.savedDisplayPath
                     )
                 )
                 _uiState.update {
@@ -499,6 +497,88 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(pendingExtractSelection = paths) }
     }
 
+    fun extractToPublicDownloads(
+        selectedOnly: Boolean = false,
+        selectedPathsOverride: Set<String>? = null,
+        passwordOverride: String? = null
+    ) {
+        val state = _uiState.value
+        val archive = state.openedArchive ?: return
+        val selectedPaths = selectedPathsOverride ?: if (selectedOnly && state.selectedEntryPaths.isNotEmpty()) {
+            state.selectedEntryPaths
+        } else null
+        val password = passwordOverride ?: archive.activePassword
+
+        if (archive.isEncrypted && password.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    passwordPrompt = PasswordPromptState(
+                        archiveName = archive.displayName,
+                        purpose = PasswordPurpose.EXTRACT_ALL,
+                        pendingTreeUri = null,
+                        pendingSelectedPaths = selectedPaths
+                    )
+                )
+            }
+            return
+        }
+
+        _uiState.update { it.copy(pendingExtractSelection = null) }
+        activeJob?.cancel()
+        activeJob = viewModelScope.launch {
+            try {
+                val result = engine.extractToPublicDownloads(
+                    archive = archive,
+                    selectedPaths = selectedPaths,
+                    password = password,
+                    onProgress = { progress ->
+                        _uiState.update { it.copy(activeProgress = progress) }
+                    }
+                )
+                historyRepo.record(
+                    ArchiveHistoryEntity(
+                        displayName = archive.displayName,
+                        formatName = archive.format.label,
+                        operationType = ArchiveHistoryEntity.OPERATION_EXTRACTED,
+                        originalSizeBytes = archive.archiveSizeBytes,
+                        resultSizeBytes = result.extractedBytes,
+                        entryCount = result.extractedFileCount,
+                        isEncrypted = archive.isEncrypted,
+                        localPath = archive.localFile.absolutePath,
+                        destinationLabel = result.destinationLabel
+                    )
+                )
+                _uiState.update {
+                    it.copy(
+                        activeProgress = null,
+                        extractionResult = result,
+                        selectedEntryPaths = emptySet(),
+                        openedArchive = it.openedArchive?.copy(activePassword = password)
+                    )
+                }
+            } catch (_: WrongPasswordException) {
+                _uiState.update {
+                    it.copy(
+                        activeProgress = null,
+                        passwordPrompt = PasswordPromptState(
+                            archiveName = archive.displayName,
+                            error = "Contraseña incorrecta. Inténtalo de nuevo.",
+                            purpose = PasswordPurpose.EXTRACT_ALL,
+                            pendingTreeUri = null,
+                            pendingSelectedPaths = selectedPaths
+                        )
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(activeProgress = null) }
+                showMessage("Extracción cancelada.")
+            } catch (e: Exception) {
+                _uiState.update { it.copy(activeProgress = null) }
+                showMessage("Error al extraer: ${e.localizedMessage ?: "archivo no válido"}")
+            }
+        }
+    }
+
     fun extractToDestination(treeUri: Uri, passwordOverride: String? = null) {
         val state = _uiState.value
         val archive = state.openedArchive ?: return
@@ -654,9 +734,17 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(passwordPrompt = null) }
         when (prompt.purpose) {
             PasswordPurpose.EXTRACT_ALL -> {
-                val tree = prompt.pendingTreeUri ?: return
-                _uiState.update { it.copy(pendingExtractSelection = prompt.pendingSelectedPaths) }
-                extractToDestination(tree, inputPassword)
+                val tree = prompt.pendingTreeUri
+                if (tree != null) {
+                    _uiState.update { it.copy(pendingExtractSelection = prompt.pendingSelectedPaths) }
+                    extractToDestination(tree, inputPassword)
+                } else {
+                    extractToPublicDownloads(
+                        selectedOnly = prompt.pendingSelectedPaths != null,
+                        selectedPathsOverride = prompt.pendingSelectedPaths,
+                        passwordOverride = inputPassword
+                    )
+                }
             }
 
             PasswordPurpose.EXTRACT_SINGLE -> {

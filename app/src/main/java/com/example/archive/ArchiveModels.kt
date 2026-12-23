@@ -163,7 +163,9 @@ data class CompressionResult(
     val compressedSizeBytes: Long,
     val itemCount: Int,
     val isEncrypted: Boolean,
-    val elapsedMillis: Long
+    val elapsedMillis: Long,
+    val savedDisplayPath: String = "Download/ZipLibre/$displayName",
+    val savedMediaUri: String? = null
 ) {
     val savedBytes: Long get() = (originalSizeBytes - compressedSizeBytes).coerceAtLeast(0L)
     val savedPercent: Int

@@ -85,5 +85,12 @@ class ArchiveCodecTest {
         assertEquals("respaldo.tar.gz", FormatUtils.ensureExtension("respaldo.zip", ArchiveFormat.TAR_GZ))
         assertEquals("respaldo.tar", FormatUtils.ensureExtension("respaldo.tgz", ArchiveFormat.TAR))
         assertEquals("nota.gz", FormatUtils.ensureExtension("nota", ArchiveFormat.GZ))
+        assertEquals("fotos.zip", FormatUtils.ensureExtension("fotos.TAR.GZ.ZIP..", ArchiveFormat.ZIP))
+        assertEquals("datos.tar.gz", FormatUtils.ensureExtension("datos.   ", ArchiveFormat.TAR_GZ))
+        assertEquals("application/zip", FormatUtils.mediaStoreMimeType("respaldo.zip"))
+        assertEquals("application/x-tar", FormatUtils.mediaStoreMimeType("respaldo.tar"))
+        assertEquals("application/gzip", FormatUtils.mediaStoreMimeType("respaldo.tar.gz"))
+        assertEquals("application/gzip", FormatUtils.mediaStoreMimeType("nota.gz"))
+        assertEquals("application/octet-stream", FormatUtils.mediaStoreMimeType("grande.z01"))
     }
 }

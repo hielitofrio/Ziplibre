@@ -43,16 +43,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.archive.CompressionResult
-import com.example.archive.FormatUtils
 import com.example.archive.ThemeMode
 import com.example.ui.AppTab
 import com.example.ui.ZipLibreViewModel
@@ -124,9 +120,6 @@ private fun ZipLibreApp(viewModel: ZipLibreViewModel) {
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var pendingSaveResult by remember { mutableStateOf<CompressionResult?>(null) }
-    var pendingSaveVolumes by remember { mutableStateOf<CompressionResult?>(null) }
-
     // Zero-permission Storage Access Framework launchers
     val pickFilesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -146,32 +139,6 @@ private fun ZipLibreApp(viewModel: ZipLibreViewModel) {
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         uri?.let { viewModel.openArchiveFromUri(it) }
-    }
-
-    val extractDestinationLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri ->
-        treeUri?.let { viewModel.extractToDestination(it) }
-    }
-
-    val saveArchiveLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("*/*")
-    ) { destUri ->
-        val result = pendingSaveResult
-        pendingSaveResult = null
-        if (destUri != null && result != null) {
-            viewModel.saveResultToUri(result.primaryFile, destUri)
-        }
-    }
-
-    val saveVolumesTreeLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri ->
-        val result = pendingSaveVolumes
-        pendingSaveVolumes = null
-        if (treeUri != null && result != null) {
-            viewModel.saveVolumesToTree(result.allVolumeFiles, treeUri)
-        }
     }
 
     // Back gesture handling for nested archive navigation and secondary tabs
@@ -310,12 +277,10 @@ private fun ZipLibreApp(viewModel: ZipLibreViewModel) {
                             onToggleEntrySelection = viewModel::toggleEntrySelection,
                             onClearSelection = viewModel::clearEntrySelection,
                             onExtractAll = {
-                                viewModel.prepareExtractPaths(selectedOnly = false)
-                                extractDestinationLauncher.launch(null)
+                                viewModel.extractToPublicDownloads(selectedOnly = false)
                             },
                             onExtractSelected = {
-                                viewModel.prepareExtractPaths(selectedOnly = true)
-                                extractDestinationLauncher.launch(null)
+                                viewModel.extractToPublicDownloads(selectedOnly = true)
                             },
                             onVerifyIntegrity = { viewModel.verifyOpenedArchive() },
                             onShareArchive = viewModel::shareOpenedArchive,
@@ -356,16 +321,6 @@ private fun ZipLibreApp(viewModel: ZipLibreViewModel) {
         CompressionResultDialog(
             result = result,
             onShare = { viewModel.shareCompressionResult(result) },
-            onSaveToDevice = {
-                if (result.allVolumeFiles.size > 1) {
-                    pendingSaveVolumes = result
-                    saveVolumesTreeLauncher.launch(null)
-                } else {
-                    pendingSaveResult = result
-                    val suggested = FormatUtils.sanitizeFileName(result.displayName)
-                    saveArchiveLauncher.launch(suggested)
-                }
-            },
             onInspect = { viewModel.inspectCompressionResult(result) },
             onDone = { viewModel.resetCompressAfterSuccess() }
         )

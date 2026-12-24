@@ -632,6 +632,13 @@ fun ExtractionResultDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (result.savedCompressedPerFile) {
+                    Text(
+                        text = "Cada archivo extraído del .zlb se guardó ya comprimido (.zip).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
         },
         confirmButton = {

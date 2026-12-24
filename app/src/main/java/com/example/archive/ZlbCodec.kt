@@ -17,6 +17,8 @@ import java.util.zip.Deflater
 import java.util.zip.DeflaterOutputStream
 import java.util.zip.Inflater
 import java.util.zip.InflaterInputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
@@ -49,6 +51,75 @@ object ZlbCodec {
     private const val GCM_TAG_BITS = 128
     private const val DEFAULT_ITERATIONS = 100_000
     private const val CHUNK_SIZE = 64 * 1024
+    private val ALREADY_COMPRESSED_EXTENSIONS = setOf(
+        "zip", "zlb", "cbz", "gz", "tgz", "xz", "txz", "tar", "rar", "7z", "bz2", "zst"
+    )
+
+    fun shouldWrapAsCompressedFile(fileName: String): Boolean {
+        val lower = fileName.lowercase()
+        if (lower.endsWith(".tar.gz") || lower.endsWith(".tar.xz")) return false
+        val ext = lower.substringAfterLast('.', "")
+        return ext !in ALREADY_COMPRESSED_EXTENSIONS
+    }
+
+    fun compressedEntryFileName(fileName: String): String {
+        return if (shouldWrapAsCompressedFile(fileName)) "$fileName.zip" else fileName
+    }
+
+    /**
+     * Streams a single extracted entry directly into a compressed `.zip` file so each
+     * extracted item from a `.zlb` container is saved already compressed with zero temp files.
+     * Returns the exact total number of compressed bytes written to [destination].
+     */
+    fun writeSingleEntryAsZip(
+        entryName: String,
+        source: InputStream,
+        destination: OutputStream,
+        compressionLevel: Int = Deflater.DEFAULT_COMPRESSION,
+        checkActive: () -> Unit = {},
+        onSourceBytes: (Long) -> Unit = {}
+    ): Long {
+        val countingOut = CountingOutputStream(BufferedOutputStream(destination, CHUNK_SIZE))
+        ZipOutputStream(countingOut).use { zos ->
+            zos.setLevel(compressionLevel)
+            val cleanEntryName = entryName.substringAfterLast('/').ifBlank { "archivo" }
+            zos.putNextEntry(ZipEntry(cleanEntryName))
+            val buffer = ByteArray(CHUNK_SIZE)
+            while (true) {
+                checkActive()
+                val read = source.read(buffer)
+                if (read <= 0) break
+                zos.write(buffer, 0, read)
+                onSourceBytes(read.toLong())
+            }
+            zos.closeEntry()
+            zos.finish()
+        }
+        return countingOut.count
+    }
+
+    private class CountingOutputStream(private val target: OutputStream) : OutputStream() {
+        var count: Long = 0L
+            private set
+
+        override fun write(b: Int) {
+            target.write(b)
+            count++
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            target.write(b, off, len)
+            count += len.toLong()
+        }
+
+        override fun flush() {
+            target.flush()
+        }
+
+        override fun close() {
+            target.close()
+        }
+    }
 
     data class ZlbHeader(
         val version: Int,

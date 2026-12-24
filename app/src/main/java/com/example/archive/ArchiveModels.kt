@@ -231,7 +231,8 @@ data class ExtractionResult(
     val extractedFileCount: Int,
     val extractedBytes: Long,
     val destinationLabel: String,
-    val elapsedMillis: Long
+    val elapsedMillis: Long,
+    val savedCompressedPerFile: Boolean = false
 )
 
 sealed interface IntegrityCheckState {

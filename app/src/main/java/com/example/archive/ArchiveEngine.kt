@@ -699,20 +699,36 @@ class ArchiveEngine(private val context: Context) {
 
             ArchiveFormat.TAR, ArchiveFormat.TAR_GZ, ArchiveFormat.TAR_XZ, ArchiveFormat.ZLB -> {
                 val job = currentCoroutineContext()[Job]
+                val saveEachAsZip = archive.format == ArchiveFormat.ZLB
                 openTarPayloadInputStream(archive.localFile, archive.format, password).use { stream ->
                     TarCodec.readEntries(stream) { header, dataStream ->
                         job?.ensureActive()
                         if (header.isDirectory) return@readEntries
                         val safeRel = FormatUtils.sanitizeRelativePath(header.name) ?: return@readEntries
                         if (!shouldExtract(safeRel, filterSet)) return@readEntries
-                        tracker.beginItem(safeRel.substringAfterLast('/'), extractedCount)
-                        val docUri = createTargetDocument(destinationTreeUri, dirCache, safeRel)
+                        val originalName = safeRel.substringAfterLast('/')
+                        val entryDir = safeRel.substringBeforeLast('/', "")
+                        val shouldWrap = saveEachAsZip && ZlbCodec.shouldWrapAsCompressedFile(originalName)
+                        val targetName = if (shouldWrap) ZlbCodec.compressedEntryFileName(originalName) else originalName
+                        val targetRel = if (entryDir.isEmpty()) targetName else "$entryDir/$targetName"
+                        tracker.beginItem(targetName, extractedCount)
+                        val docUri = createTargetDocument(destinationTreeUri, dirCache, targetRel)
                         context.contentResolver.openOutputStream(docUri, "w")?.use { rawOut ->
-                            BufferedOutputStream(rawOut, BUFFER_SIZE).use { output ->
-                                copyWithProgressBlocking(dataStream, output, job) {
-                                    tracker.addBytes(it)
+                            if (shouldWrap) {
+                                ZlbCodec.writeSingleEntryAsZip(
+                                    entryName = originalName,
+                                    source = dataStream,
+                                    destination = rawOut,
+                                    checkActive = { job?.ensureActive() },
+                                    onSourceBytes = { tracker.addBytes(it) }
+                                )
+                            } else {
+                                BufferedOutputStream(rawOut, BUFFER_SIZE).use { output ->
+                                    copyWithProgressBlocking(dataStream, output, job) {
+                                        tracker.addBytes(it)
+                                    }
+                                    output.flush()
                                 }
-                                output.flush()
                             }
                         }
                         extractedCount++
@@ -744,7 +760,8 @@ class ArchiveEngine(private val context: Context) {
             extractedFileCount = extractedCount,
             extractedBytes = tracker.processedBytes,
             destinationLabel = label,
-            elapsedMillis = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+            elapsedMillis = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L),
+            savedCompressedPerFile = archive.format == ArchiveFormat.ZLB
         )
     }
 
@@ -1078,10 +1095,13 @@ class ArchiveEngine(private val context: Context) {
         relativeEntryPath: String,
         baseSubFolder: String,
         job: Job?,
+        wrapAsCompressedZip: Boolean = false,
         onBytes: (Long) -> Unit
     ) {
         val safeRel = FormatUtils.sanitizeRelativePath(relativeEntryPath) ?: return
-        val fileName = safeRel.substringAfterLast('/')
+        val originalName = safeRel.substringAfterLast('/')
+        val shouldWrap = wrapAsCompressedZip && ZlbCodec.shouldWrapAsCompressedFile(originalName)
+        val fileName = if (shouldWrap) ZlbCodec.compressedEntryFileName(originalName) else originalName
         val entryDir = safeRel.substringBeforeLast('/', "")
         val combinedSub = listOf(baseSubFolder, entryDir).filter { it.isNotBlank() }.joinToString("/")
         val relativeFolder = if (combinedSub.isEmpty()) {
@@ -1103,15 +1123,27 @@ class ArchiveEngine(private val context: Context) {
                 ?: throw IllegalStateException("No se pudo crear $fileName en Descargas")
             try {
                 var writtenBytes = 0L
-                resolver.openOutputStream(insertedUri, "w")?.use { rawOut ->
-                    BufferedOutputStream(rawOut, BUFFER_SIZE).use { bufferedOut ->
-                        copyWithProgressBlocking(input, bufferedOut, job) { delta ->
-                            writtenBytes += delta
-                            onBytes(delta)
+                val rawOut = resolver.openOutputStream(insertedUri, "w")
+                    ?: throw IllegalStateException("No se pudo escribir $fileName")
+                if (shouldWrap) {
+                    writtenBytes = ZlbCodec.writeSingleEntryAsZip(
+                        entryName = originalName,
+                        source = input,
+                        destination = rawOut,
+                        checkActive = { job?.ensureActive() },
+                        onSourceBytes = onBytes
+                    )
+                } else {
+                    rawOut.use { streamOut ->
+                        BufferedOutputStream(streamOut, BUFFER_SIZE).use { bufferedOut ->
+                            copyWithProgressBlocking(input, bufferedOut, job) { delta ->
+                                writtenBytes += delta
+                                onBytes(delta)
+                            }
+                            bufferedOut.flush()
                         }
-                        bufferedOut.flush()
                     }
-                } ?: throw IllegalStateException("No se pudo escribir $fileName")
+                }
                 val doneValues = ContentValues().apply {
                     put(MediaStore.Downloads.IS_PENDING, 0)
                     put(MediaStore.Downloads.SIZE, writtenBytes)
@@ -1127,8 +1159,23 @@ class ArchiveEngine(private val context: Context) {
                 if (combinedSub.isEmpty()) PUBLIC_DOWNLOAD_SUBDIR else "$PUBLIC_DOWNLOAD_SUBDIR/$combinedSub"
             ).apply { mkdirs() }
             val target = File(baseDir, fileName)
-            BufferedOutputStream(FileOutputStream(target), BUFFER_SIZE).use { output ->
-                copyWithProgressBlocking(input, output, job, onBytes)
+            try {
+                if (shouldWrap) {
+                    ZlbCodec.writeSingleEntryAsZip(
+                        entryName = originalName,
+                        source = input,
+                        destination = FileOutputStream(target),
+                        checkActive = { job?.ensureActive() },
+                        onSourceBytes = onBytes
+                    )
+                } else {
+                    BufferedOutputStream(FileOutputStream(target), BUFFER_SIZE).use { output ->
+                        copyWithProgressBlocking(input, output, job, onBytes)
+                    }
+                }
+            } catch (t: Throwable) {
+                target.delete()
+                throw t
             }
         }
     }
@@ -1187,18 +1234,22 @@ class ArchiveEngine(private val context: Context) {
             }
 
             ArchiveFormat.TAR, ArchiveFormat.TAR_GZ, ArchiveFormat.TAR_XZ, ArchiveFormat.ZLB -> {
+                val saveEachAsZip = archive.format == ArchiveFormat.ZLB
                 openTarPayloadInputStream(archive.localFile, archive.format, password).use { stream ->
                     TarCodec.readEntries(stream) { header, dataStream ->
                         job?.ensureActive()
                         if (header.isDirectory) return@readEntries
                         val safeRel = FormatUtils.sanitizeRelativePath(header.name) ?: return@readEntries
                         if (!shouldExtract(safeRel, filterSet)) return@readEntries
-                        tracker.beginItem(safeRel.substringAfterLast('/'), extractedCount)
+                        val originalName = safeRel.substringAfterLast('/')
+                        val displayItemName = if (saveEachAsZip) ZlbCodec.compressedEntryFileName(originalName) else originalName
+                        tracker.beginItem(displayItemName, extractedCount)
                         writeStreamToPublicDownloads(
                             input = dataStream,
                             relativeEntryPath = safeRel,
                             baseSubFolder = subFolderName,
                             job = job,
+                            wrapAsCompressedZip = saveEachAsZip,
                             onBytes = { tracker.addBytes(it) }
                         )
                         extractedCount++
@@ -1237,7 +1288,8 @@ class ArchiveEngine(private val context: Context) {
             extractedFileCount = extractedCount,
             extractedBytes = tracker.processedBytes,
             destinationLabel = label,
-            elapsedMillis = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+            elapsedMillis = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L),
+            savedCompressedPerFile = archive.format == ArchiveFormat.ZLB
         )
     }
 

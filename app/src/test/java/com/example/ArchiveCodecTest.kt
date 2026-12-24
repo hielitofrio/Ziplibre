@@ -21,6 +21,7 @@ import java.io.File
 import java.util.zip.Deflater
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipInputStream
 
 class ArchiveCodecTest {
 
@@ -229,5 +230,32 @@ class ArchiveCodecTest {
             }
         }
         assertArrayEquals(payload, recovered["archivo/grande.txt"])
+    }
+
+    @Test
+    fun zlbSingleEntryCompressionSavesValidZipAndSkipsArchives() {
+        assertEquals("nota.txt.zip", ZlbCodec.compressedEntryFileName("nota.txt"))
+        assertEquals("foto.jpg.zip", ZlbCodec.compressedEntryFileName("foto.jpg"))
+        assertEquals("paquete.zip", ZlbCodec.compressedEntryFileName("paquete.zip"))
+        assertEquals("backup.tar.gz", ZlbCodec.compressedEntryFileName("backup.tar.gz"))
+        assertEquals("secreto.zlb", ZlbCodec.compressedEntryFileName("secreto.zlb"))
+
+        val payload = "Documento extraído de un archivo .zlb ya comprimido. ".repeat(120).toByteArray(Charsets.UTF_8)
+        val zipOut = ByteArrayOutputStream()
+        val written = ZlbCodec.writeSingleEntryAsZip(
+            entryName = "docs/informe.txt",
+            source = ByteArrayInputStream(payload),
+            destination = zipOut
+        )
+        val zipBytes = zipOut.toByteArray()
+        assertEquals(zipBytes.size.toLong(), written)
+        assertTrue("Expected compressed zip smaller than payload", zipBytes.size < payload.size / 4)
+
+        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+            val entry = zis.nextEntry
+            assertNotNull(entry)
+            assertEquals("informe.txt", entry!!.name)
+            assertArrayEquals(payload, zis.readBytes())
+        }
     }
 }

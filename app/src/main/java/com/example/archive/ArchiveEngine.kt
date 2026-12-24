@@ -20,6 +20,9 @@ import net.lingala.zip4j.model.enums.AesKeyStrength
 import net.lingala.zip4j.model.enums.CompressionLevel
 import net.lingala.zip4j.model.enums.CompressionMethod
 import net.lingala.zip4j.model.enums.EncryptionMethod
+import org.tukaani.xz.LZMA2Options
+import org.tukaani.xz.XZInputStream
+import org.tukaani.xz.XZOutputStream
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -125,6 +128,7 @@ class ArchiveEngine(private val context: Context) {
         strength: CompressionStrength,
         password: String,
         splitOption: SplitOption,
+        deleteOriginals: Boolean = false,
         onProgress: (CompressionProgress) -> Unit
     ): CompressionResult = withContext(Dispatchers.IO) {
         require(items.isNotEmpty()) { "Selecciona al menos un archivo" }
@@ -143,14 +147,19 @@ class ArchiveEngine(private val context: Context) {
 
         try {
             val volumeFiles: List<File> = when (format) {
-                ArchiveFormat.ZIP -> createZipArchive(
+                ArchiveFormat.ZIP, ArchiveFormat.CBZ -> createZipArchive(
                     items = dedupedItems,
                     outFile = outFile,
                     strength = strength,
                     password = password,
-                    splitBytes = splitOption.bytes,
+                    splitBytes = if (format.supportsSplit) splitOption.bytes else 0L,
                     tracker = tracker
                 )
+
+                ArchiveFormat.ZLB -> {
+                    createZlbArchive(dedupedItems, outFile, strength, password, tracker)
+                    listOf(outFile)
+                }
 
                 ArchiveFormat.TAR -> {
                     createTarArchive(dedupedItems, outFile, tracker)
@@ -162,8 +171,18 @@ class ArchiveEngine(private val context: Context) {
                     listOf(outFile)
                 }
 
+                ArchiveFormat.TAR_XZ -> {
+                    createTarXzArchive(dedupedItems, outFile, strength, tracker)
+                    listOf(outFile)
+                }
+
                 ArchiveFormat.GZ -> {
                     createGzArchive(dedupedItems.first(), outFile, strength, tracker)
+                    listOf(outFile)
+                }
+
+                ArchiveFormat.XZ -> {
+                    createXzArchive(dedupedItems.first(), outFile, strength, tracker)
                     listOf(outFile)
                 }
             }
@@ -171,6 +190,19 @@ class ArchiveEngine(private val context: Context) {
             val totalOutSize = volumeFiles.sumOf { if (it.exists()) it.length() else 0L }
             val actualInputSize = maxOf(totalBytes, tracker.processedBytes)
             val savedInfo = saveVolumesToPublicDownloads(volumeFiles, format)
+
+            // Only delete original source files AFTER the archive is safely created & saved in Descargas.
+            val deletionResult = if (deleteOriginals && totalOutSize > 0L) {
+                val urisToDelete = if (format.supportsMultiFile) {
+                    dedupedItems.map { it.uri }
+                } else {
+                    listOf(dedupedItems.first().uri)
+                }
+                deleteOriginalUris(urisToDelete)
+            } else {
+                null
+            }
+
             CompressionResult(
                 primaryFile = outFile,
                 allVolumeFiles = volumeFiles,
@@ -178,11 +210,12 @@ class ArchiveEngine(private val context: Context) {
                 format = format,
                 originalSizeBytes = actualInputSize,
                 compressedSizeBytes = totalOutSize,
-                itemCount = if (format == ArchiveFormat.GZ) 1 else dedupedItems.size,
-                isEncrypted = format == ArchiveFormat.ZIP && password.isNotEmpty(),
+                itemCount = if (format.supportsMultiFile) dedupedItems.size else 1,
+                isEncrypted = format.supportsPassword && password.isNotEmpty(),
                 elapsedMillis = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L),
                 savedDisplayPath = savedInfo.displayPath,
-                savedMediaUri = savedInfo.primaryUri?.toString()
+                savedMediaUri = savedInfo.primaryUri?.toString(),
+                deletionResult = deletionResult
             )
         } catch (t: Throwable) {
             outFile.delete()
@@ -336,6 +369,41 @@ class ArchiveEngine(private val context: Context) {
         writer.finish()
     }
 
+    private suspend fun createZlbArchive(
+        items: List<SourceItem>,
+        outFile: File,
+        strength: CompressionStrength,
+        password: String,
+        tracker: ProgressTracker
+    ) {
+        val useCompression = strength != CompressionStrength.STORE
+        val level = toDeflaterLevel(strength)
+        ZlbCodec.createPayloadOutputStream(
+            outFile = outFile,
+            deflaterLevel = level,
+            useCompression = useCompression,
+            password = password
+        ).use { payloadOut ->
+            writeItemsToTar(items, payloadOut, tracker)
+        }
+    }
+
+    private suspend fun createTarXzArchive(
+        items: List<SourceItem>,
+        outFile: File,
+        strength: CompressionStrength,
+        tracker: ProgressTracker
+    ) {
+        val options = toLzma2Options(strength)
+        BufferedOutputStream(FileOutputStream(outFile), BUFFER_SIZE).use { fileOut ->
+            XZOutputStream(fileOut, options).use { xz ->
+                BufferedOutputStream(xz, BUFFER_SIZE).use { buffered ->
+                    writeItemsToTar(items, buffered, tracker)
+                }
+            }
+        }
+    }
+
     private suspend fun createGzArchive(
         item: SourceItem,
         outFile: File,
@@ -353,12 +421,53 @@ class ArchiveEngine(private val context: Context) {
         } ?: throw IllegalStateException("No se pudo leer ${item.displayName}")
     }
 
+    private suspend fun createXzArchive(
+        item: SourceItem,
+        outFile: File,
+        strength: CompressionStrength,
+        tracker: ProgressTracker
+    ) {
+        tracker.beginItem(item.displayName, 0)
+        val options = toLzma2Options(strength)
+        context.contentResolver.openInputStream(item.uri)?.use { raw ->
+            BufferedOutputStream(FileOutputStream(outFile), BUFFER_SIZE).use { fileOut ->
+                XZOutputStream(fileOut, options).use { xz ->
+                    copyWithProgress(BufferedInputStream(raw, BUFFER_SIZE), xz) {
+                        tracker.addBytes(it)
+                    }
+                    xz.finish()
+                }
+            }
+        } ?: throw IllegalStateException("No se pudo leer ${item.displayName}")
+    }
+
+    private fun deleteOriginalUris(uris: List<Uri>): OriginalsDeletionResult {
+        val resolver = context.contentResolver
+        var deleted = 0
+        var failed = 0
+        for (uri in uris.distinct()) {
+            val removed = runCatching {
+                if (DocumentsContract.isDocumentUri(context, uri)) {
+                    DocumentsContract.deleteDocument(resolver, uri)
+                } else {
+                    resolver.delete(uri, null, null) > 0
+                }
+            }.getOrDefault(false)
+            if (removed) deleted++ else failed++
+        }
+        return OriginalsDeletionResult(
+            attempted = true,
+            deletedCount = deleted,
+            failedCount = failed
+        )
+    }
+
     suspend fun openArchiveFromUri(uri: Uri, password: String = ""): OpenedArchiveInfo = withContext(Dispatchers.IO) {
         val meta = queryDisplayMeta(uri)
         val displayName = meta.first.ifBlank { "archivo.zip" }
         val format = ArchiveFormat.detectFromName(displayName)
             ?: sniffFormat(uri)
-            ?: throw UnsupportedFormatException("Formato no compatible. Usa ZIP, TAR, TAR.GZ o GZ.")
+            ?: throw UnsupportedFormatException("Formato no compatible. Usa ZIP, ZLB, TAR.XZ, TAR.GZ, TAR, CBZ, XZ o GZ.")
         val safeName = FormatUtils.sanitizeFileName(displayName)
         val cachedCopy = File(archivesDir, "open_${System.currentTimeMillis()}_$safeName")
         context.contentResolver.openInputStream(uri)?.use { input ->
@@ -378,10 +487,10 @@ class ArchiveEngine(private val context: Context) {
         password: String = ""
     ): OpenedArchiveInfo = withContext(Dispatchers.IO) {
         val resolvedFormat = format ?: sniffFormat(file)
-            ?: throw UnsupportedFormatException("Formato no compatible. Usa ZIP, TAR, TAR.GZ o GZ.")
+            ?: throw UnsupportedFormatException("Formato no compatible. Usa ZIP, ZLB, TAR.XZ, TAR.GZ, TAR, CBZ, XZ o GZ.")
 
         when (resolvedFormat) {
-            ArchiveFormat.ZIP -> {
+            ArchiveFormat.ZIP, ArchiveFormat.CBZ -> {
                 val zip = if (password.isNotEmpty()) ZipFile(file, password.toCharArray()) else ZipFile(file)
                 val headers = zip.fileHeaders
                 val entries = headers.map { header ->
@@ -402,7 +511,7 @@ class ArchiveEngine(private val context: Context) {
                     localFile = file,
                     sourceUri = sourceUri,
                     displayName = displayName,
-                    format = ArchiveFormat.ZIP,
+                    format = resolvedFormat,
                     archiveSizeBytes = file.length(),
                     totalUncompressedBytes = entries.filterNot { it.isDirectory }.sumOf { it.sizeBytes },
                     isEncrypted = entries.any { it.isEncrypted } || zip.isEncrypted,
@@ -411,15 +520,44 @@ class ArchiveEngine(private val context: Context) {
                 )
             }
 
+            ArchiveFormat.ZLB -> {
+                val zlbHeader = ZlbCodec.peekHeader(file)
+                    ?: throw UnsupportedFormatException("El archivo .zlb está dañado o no es válido.")
+                if (zlbHeader.isEncrypted && password.isEmpty()) {
+                    OpenedArchiveInfo(
+                        localFile = file,
+                        sourceUri = sourceUri,
+                        displayName = displayName,
+                        format = ArchiveFormat.ZLB,
+                        archiveSizeBytes = file.length(),
+                        totalUncompressedBytes = 0L,
+                        isEncrypted = true,
+                        entries = emptyList(),
+                        activePassword = ""
+                    )
+                } else {
+                    readTarArchiveInfo(
+                        file = file,
+                        sourceUri = sourceUri,
+                        displayName = displayName,
+                        format = ArchiveFormat.ZLB,
+                        compressed = zlbHeader.isCompressed,
+                        isEncrypted = zlbHeader.isEncrypted,
+                        password = password
+                    )
+                }
+            }
+
             ArchiveFormat.TAR -> readTarArchiveInfo(file, sourceUri, displayName, ArchiveFormat.TAR, compressed = false)
             ArchiveFormat.TAR_GZ -> readTarArchiveInfo(file, sourceUri, displayName, ArchiveFormat.TAR_GZ, compressed = true)
-            ArchiveFormat.GZ -> {
+            ArchiveFormat.TAR_XZ -> readTarArchiveInfo(file, sourceUri, displayName, ArchiveFormat.TAR_XZ, compressed = true)
+            ArchiveFormat.GZ, ArchiveFormat.XZ -> {
                 val innerName = FormatUtils.stripArchiveExtension(displayName)
                 OpenedArchiveInfo(
                     localFile = file,
                     sourceUri = sourceUri,
                     displayName = displayName,
-                    format = ArchiveFormat.GZ,
+                    format = resolvedFormat,
                     archiveSizeBytes = file.length(),
                     totalUncompressedBytes = file.length(),
                     isEncrypted = false,
@@ -439,32 +577,49 @@ class ArchiveEngine(private val context: Context) {
         }
     }
 
+    private fun openTarPayloadInputStream(file: File, format: ArchiveFormat, password: String): InputStream {
+        return when (format) {
+            ArchiveFormat.TAR -> BufferedInputStream(FileInputStream(file), BUFFER_SIZE)
+            ArchiveFormat.TAR_GZ -> GZIPInputStream(BufferedInputStream(FileInputStream(file), BUFFER_SIZE), BUFFER_SIZE)
+            ArchiveFormat.TAR_XZ -> XZInputStream(BufferedInputStream(FileInputStream(file), BUFFER_SIZE))
+            ArchiveFormat.ZLB -> ZlbCodec.openPayloadInputStream(file, password).second
+            else -> throw UnsupportedFormatException("Formato TAR no compatible.")
+        }
+    }
+
+    private fun openSinglePayloadInputStream(file: File, format: ArchiveFormat): InputStream {
+        return when (format) {
+            ArchiveFormat.GZ -> GZIPInputStream(BufferedInputStream(FileInputStream(file), BUFFER_SIZE), BUFFER_SIZE)
+            ArchiveFormat.XZ -> XZInputStream(BufferedInputStream(FileInputStream(file), BUFFER_SIZE))
+            else -> throw UnsupportedFormatException("Formato comprimido no compatible.")
+        }
+    }
+
     private fun readTarArchiveInfo(
         file: File,
         sourceUri: Uri?,
         displayName: String,
         format: ArchiveFormat,
-        compressed: Boolean
+        compressed: Boolean,
+        isEncrypted: Boolean = false,
+        password: String = ""
     ): OpenedArchiveInfo {
         val entries = mutableListOf<ArchiveEntryInfo>()
-        BufferedInputStream(FileInputStream(file), BUFFER_SIZE).use { raw ->
-            val stream: InputStream = if (compressed) GZIPInputStream(raw, BUFFER_SIZE) else raw
-            stream.use { tarStream ->
-                TarCodec.readEntries(tarStream) { header, _ ->
-                    val normalized = header.name.replace('\\', '/').trimStart('/').trimEnd('/')
-                    if (normalized.isNotEmpty()) {
-                        entries.add(
-                            ArchiveEntryInfo(
-                                path = if (header.isDirectory) "$normalized/" else normalized,
-                                name = normalized.substringAfterLast('/', normalized),
-                                isDirectory = header.isDirectory,
-                                sizeBytes = header.size.coerceAtLeast(0L),
-                                compressedSizeBytes = if (compressed) 0L else header.size.coerceAtLeast(0L),
-                                lastModifiedMillis = header.lastModifiedMillis,
-                                isEncrypted = false
-                            )
+        openTarPayloadInputStream(file, format, password).use { tarStream ->
+            TarCodec.readEntries(tarStream) { header, _ ->
+                val normalized = header.name.replace('\\', '/').trimStart('/').trimEnd('/')
+                if (normalized.isNotEmpty()) {
+                    entries.add(
+                        ArchiveEntryInfo(
+                            path = if (header.isDirectory) "$normalized/" else normalized,
+                            name = normalized.substringAfterLast('/', normalized),
+                            isDirectory = header.isDirectory,
+                            sizeBytes = header.size.coerceAtLeast(0L),
+                            compressedSizeBytes = if (compressed) 0L else header.size.coerceAtLeast(0L),
+                            lastModifiedMillis = header.lastModifiedMillis,
+                            isEncrypted = isEncrypted
                         )
-                    }
+                    )
                 }
             }
         }
@@ -511,7 +666,7 @@ class ArchiveEngine(private val context: Context) {
 
         var extractedCount = 0
         when (archive.format) {
-            ArchiveFormat.ZIP -> {
+            ArchiveFormat.ZIP, ArchiveFormat.CBZ -> {
                 val zip = if (password.isNotEmpty()) ZipFile(archive.localFile, password.toCharArray()) else ZipFile(archive.localFile)
                 try {
                     val headers = zip.fileHeaders
@@ -542,38 +697,34 @@ class ArchiveEngine(private val context: Context) {
                 }
             }
 
-            ArchiveFormat.TAR, ArchiveFormat.TAR_GZ -> {
+            ArchiveFormat.TAR, ArchiveFormat.TAR_GZ, ArchiveFormat.TAR_XZ, ArchiveFormat.ZLB -> {
                 val job = currentCoroutineContext()[Job]
-                val isGz = archive.format == ArchiveFormat.TAR_GZ
-                BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE).use { raw ->
-                    val tarStream: InputStream = if (isGz) GZIPInputStream(raw, BUFFER_SIZE) else raw
-                    tarStream.use { stream ->
-                        TarCodec.readEntries(stream) { header, dataStream ->
-                            job?.ensureActive()
-                            if (header.isDirectory) return@readEntries
-                            val safeRel = FormatUtils.sanitizeRelativePath(header.name) ?: return@readEntries
-                            if (!shouldExtract(safeRel, filterSet)) return@readEntries
-                            tracker.beginItem(safeRel.substringAfterLast('/'), extractedCount)
-                            val docUri = createTargetDocument(destinationTreeUri, dirCache, safeRel)
-                            context.contentResolver.openOutputStream(docUri, "w")?.use { rawOut ->
-                                BufferedOutputStream(rawOut, BUFFER_SIZE).use { output ->
-                                    copyWithProgressBlocking(dataStream, output, job) {
-                                        tracker.addBytes(it)
-                                    }
-                                    output.flush()
+                openTarPayloadInputStream(archive.localFile, archive.format, password).use { stream ->
+                    TarCodec.readEntries(stream) { header, dataStream ->
+                        job?.ensureActive()
+                        if (header.isDirectory) return@readEntries
+                        val safeRel = FormatUtils.sanitizeRelativePath(header.name) ?: return@readEntries
+                        if (!shouldExtract(safeRel, filterSet)) return@readEntries
+                        tracker.beginItem(safeRel.substringAfterLast('/'), extractedCount)
+                        val docUri = createTargetDocument(destinationTreeUri, dirCache, safeRel)
+                        context.contentResolver.openOutputStream(docUri, "w")?.use { rawOut ->
+                            BufferedOutputStream(rawOut, BUFFER_SIZE).use { output ->
+                                copyWithProgressBlocking(dataStream, output, job) {
+                                    tracker.addBytes(it)
                                 }
+                                output.flush()
                             }
-                            extractedCount++
                         }
+                        extractedCount++
                     }
                 }
             }
 
-            ArchiveFormat.GZ -> {
+            ArchiveFormat.GZ, ArchiveFormat.XZ -> {
                 val outName = FormatUtils.sanitizeFileName(FormatUtils.stripArchiveExtension(archive.displayName))
                 tracker.beginItem(outName, 0)
                 val docUri = createTargetDocument(destinationTreeUri, dirCache, outName)
-                GZIPInputStream(BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE), BUFFER_SIZE).use { input ->
+                openSinglePayloadInputStream(archive.localFile, archive.format).use { input ->
                     context.contentResolver.openOutputStream(docUri, "w")?.use { rawOut ->
                         BufferedOutputStream(rawOut, BUFFER_SIZE).use { output ->
                             copyWithProgress(input, output) {
@@ -607,7 +758,7 @@ class ArchiveEngine(private val context: Context) {
         val target = File(extractedCacheDir, "${System.currentTimeMillis()}_${safeRel.substringAfterLast('/')}")
 
         when (archive.format) {
-            ArchiveFormat.ZIP -> {
+            ArchiveFormat.ZIP, ArchiveFormat.CBZ -> {
                 val zip = if (password.isNotEmpty()) ZipFile(archive.localFile, password.toCharArray()) else ZipFile(archive.localFile)
                 val header = zip.fileHeaders.firstOrNull {
                     FormatUtils.sanitizeRelativePath(it.fileName) == safeRel
@@ -625,12 +776,10 @@ class ArchiveEngine(private val context: Context) {
                 }
             }
 
-            ArchiveFormat.TAR, ArchiveFormat.TAR_GZ -> {
+            ArchiveFormat.TAR, ArchiveFormat.TAR_GZ, ArchiveFormat.TAR_XZ, ArchiveFormat.ZLB -> {
                 var found = false
-                val isGz = archive.format == ArchiveFormat.TAR_GZ
-                BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE).use { raw ->
-                    val tarStream: InputStream = if (isGz) GZIPInputStream(raw, BUFFER_SIZE) else raw
-                    tarStream.use { stream ->
+                try {
+                    openTarPayloadInputStream(archive.localFile, archive.format, password).use { stream ->
                         TarCodec.readEntries(stream) { header, data ->
                             if (!found && !header.isDirectory && FormatUtils.sanitizeRelativePath(header.name) == safeRel) {
                                 BufferedOutputStream(FileOutputStream(target), BUFFER_SIZE).use { out ->
@@ -640,6 +789,9 @@ class ArchiveEngine(private val context: Context) {
                             }
                         }
                     }
+                } catch (e: WrongPasswordException) {
+                    target.delete()
+                    throw e
                 }
                 if (!found) {
                     target.delete()
@@ -647,8 +799,8 @@ class ArchiveEngine(private val context: Context) {
                 }
             }
 
-            ArchiveFormat.GZ -> {
-                GZIPInputStream(BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE), BUFFER_SIZE).use { input ->
+            ArchiveFormat.GZ, ArchiveFormat.XZ -> {
+                openSinglePayloadInputStream(archive.localFile, archive.format).use { input ->
                     BufferedOutputStream(FileOutputStream(target), BUFFER_SIZE).use { output ->
                         input.copyTo(output, BUFFER_SIZE)
                     }
@@ -662,7 +814,7 @@ class ArchiveEngine(private val context: Context) {
         withContext(Dispatchers.IO) {
             try {
                 when (archive.format) {
-                    ArchiveFormat.ZIP -> {
+                    ArchiveFormat.ZIP, ArchiveFormat.CBZ -> {
                         val zip = if (password.isNotEmpty()) {
                             ZipFile(archive.localFile, password.toCharArray())
                         } else {
@@ -686,31 +838,27 @@ class ArchiveEngine(private val context: Context) {
                         IntegrityCheckState.Valid(count)
                     }
 
-                    ArchiveFormat.TAR, ArchiveFormat.TAR_GZ -> {
+                    ArchiveFormat.TAR, ArchiveFormat.TAR_GZ, ArchiveFormat.TAR_XZ, ArchiveFormat.ZLB -> {
                         val job = currentCoroutineContext()[Job]
                         val drain = ByteArray(BUFFER_SIZE)
                         var count = 0
-                        val isGz = archive.format == ArchiveFormat.TAR_GZ
-                        BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE).use { raw ->
-                            val stream: InputStream = if (isGz) GZIPInputStream(raw, BUFFER_SIZE) else raw
-                            stream.use { tarStream ->
-                                TarCodec.readEntries(tarStream) { header, data ->
-                                    job?.ensureActive()
-                                    if (!header.isDirectory) {
-                                        while (data.read(drain) >= 0) {
-                                            job?.ensureActive()
-                                        }
-                                        count++
+                        openTarPayloadInputStream(archive.localFile, archive.format, password).use { tarStream ->
+                            TarCodec.readEntries(tarStream) { header, data ->
+                                job?.ensureActive()
+                                if (!header.isDirectory) {
+                                    while (data.read(drain) >= 0) {
+                                        job?.ensureActive()
                                     }
+                                    count++
                                 }
                             }
                         }
                         IntegrityCheckState.Valid(count)
                     }
 
-                    ArchiveFormat.GZ -> {
+                    ArchiveFormat.GZ, ArchiveFormat.XZ -> {
                         val drain = ByteArray(BUFFER_SIZE)
-                        GZIPInputStream(BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE), BUFFER_SIZE).use { input ->
+                        openSinglePayloadInputStream(archive.localFile, archive.format).use { input ->
                             while (input.read(drain) >= 0) {
                                 currentCoroutineContext().ensureActive()
                             }
@@ -718,6 +866,8 @@ class ArchiveEngine(private val context: Context) {
                         IntegrityCheckState.Valid(1)
                     }
                 }
+            } catch (_: WrongPasswordException) {
+                IntegrityCheckState.Invalid("Contraseña incorrecta para verificar este archivo.")
             } catch (e: ZipException) {
                 if (e.type == ZipException.Type.WRONG_PASSWORD) {
                     IntegrityCheckState.Invalid("Contraseña incorrecta para verificar este ZIP.")
@@ -1008,7 +1158,7 @@ class ArchiveEngine(private val context: Context) {
 
         var extractedCount = 0
         when (archive.format) {
-            ArchiveFormat.ZIP -> {
+            ArchiveFormat.ZIP, ArchiveFormat.CBZ -> {
                 val zip = if (password.isNotEmpty()) ZipFile(archive.localFile, password.toCharArray()) else ZipFile(archive.localFile)
                 try {
                     for (header in zip.fileHeaders) {
@@ -1036,34 +1186,30 @@ class ArchiveEngine(private val context: Context) {
                 }
             }
 
-            ArchiveFormat.TAR, ArchiveFormat.TAR_GZ -> {
-                val isGz = archive.format == ArchiveFormat.TAR_GZ
-                BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE).use { raw ->
-                    val tarStream: InputStream = if (isGz) GZIPInputStream(raw, BUFFER_SIZE) else raw
-                    tarStream.use { stream ->
-                        TarCodec.readEntries(stream) { header, dataStream ->
-                            job?.ensureActive()
-                            if (header.isDirectory) return@readEntries
-                            val safeRel = FormatUtils.sanitizeRelativePath(header.name) ?: return@readEntries
-                            if (!shouldExtract(safeRel, filterSet)) return@readEntries
-                            tracker.beginItem(safeRel.substringAfterLast('/'), extractedCount)
-                            writeStreamToPublicDownloads(
-                                input = dataStream,
-                                relativeEntryPath = safeRel,
-                                baseSubFolder = subFolderName,
-                                job = job,
-                                onBytes = { tracker.addBytes(it) }
-                            )
-                            extractedCount++
-                        }
+            ArchiveFormat.TAR, ArchiveFormat.TAR_GZ, ArchiveFormat.TAR_XZ, ArchiveFormat.ZLB -> {
+                openTarPayloadInputStream(archive.localFile, archive.format, password).use { stream ->
+                    TarCodec.readEntries(stream) { header, dataStream ->
+                        job?.ensureActive()
+                        if (header.isDirectory) return@readEntries
+                        val safeRel = FormatUtils.sanitizeRelativePath(header.name) ?: return@readEntries
+                        if (!shouldExtract(safeRel, filterSet)) return@readEntries
+                        tracker.beginItem(safeRel.substringAfterLast('/'), extractedCount)
+                        writeStreamToPublicDownloads(
+                            input = dataStream,
+                            relativeEntryPath = safeRel,
+                            baseSubFolder = subFolderName,
+                            job = job,
+                            onBytes = { tracker.addBytes(it) }
+                        )
+                        extractedCount++
                     }
                 }
             }
 
-            ArchiveFormat.GZ -> {
+            ArchiveFormat.GZ, ArchiveFormat.XZ -> {
                 val outName = FormatUtils.sanitizeFileName(FormatUtils.stripArchiveExtension(archive.displayName))
                 tracker.beginItem(outName, 0)
-                GZIPInputStream(BufferedInputStream(FileInputStream(archive.localFile), BUFFER_SIZE), BUFFER_SIZE).use { input ->
+                openSinglePayloadInputStream(archive.localFile, archive.format).use { input ->
                     writeStreamToPublicDownloads(
                         input = input,
                         relativeEntryPath = outName,
@@ -1247,7 +1393,7 @@ class ArchiveEngine(private val context: Context) {
     private fun sniffFormat(uri: Uri): ArchiveFormat? {
         return runCatching {
             context.contentResolver.openInputStream(uri)?.use { stream ->
-                val header = ByteArray(4)
+                val header = ByteArray(6)
                 val n = stream.read(header)
                 sniffHeaderBytes(header, n)
             }
@@ -1257,7 +1403,7 @@ class ArchiveEngine(private val context: Context) {
     private fun sniffFormat(file: File): ArchiveFormat? {
         return runCatching {
             FileInputStream(file).use { stream ->
-                val header = ByteArray(4)
+                val header = ByteArray(6)
                 val n = stream.read(header)
                 sniffHeaderBytes(header, n)
             }
@@ -1265,8 +1411,21 @@ class ArchiveEngine(private val context: Context) {
     }
 
     private fun sniffHeaderBytes(header: ByteArray, read: Int): ArchiveFormat? {
+        if (read >= 4 && ZlbCodec.peekHeader(header)) {
+            return ArchiveFormat.ZLB
+        }
         if (read >= 2 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()) {
             return ArchiveFormat.ZIP
+        }
+        if (read >= 6 &&
+            header[0] == 0xFD.toByte() &&
+            header[1] == 0x37.toByte() &&
+            header[2] == 0x7A.toByte() &&
+            header[3] == 0x58.toByte() &&
+            header[4] == 0x5A.toByte() &&
+            header[5] == 0x00.toByte()
+        ) {
+            return ArchiveFormat.TAR_XZ
         }
         if (read >= 2 && header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte()) {
             return ArchiveFormat.TAR_GZ
@@ -1279,6 +1438,16 @@ class ArchiveEngine(private val context: Context) {
         CompressionStrength.FAST -> Deflater.BEST_SPEED
         CompressionStrength.NORMAL -> Deflater.DEFAULT_COMPRESSION
         CompressionStrength.MAXIMUM -> Deflater.BEST_COMPRESSION
+    }
+
+    private fun toLzma2Options(strength: CompressionStrength): LZMA2Options {
+        val preset = when (strength) {
+            CompressionStrength.STORE -> 0
+            CompressionStrength.FAST -> 1
+            CompressionStrength.NORMAL -> 4
+            CompressionStrength.MAXIMUM -> 6
+        }
+        return LZMA2Options(preset)
     }
 
     private suspend fun copyWithProgress(

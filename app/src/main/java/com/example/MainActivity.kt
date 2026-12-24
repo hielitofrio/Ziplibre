@@ -262,6 +262,7 @@ private fun ZipLibreApp(viewModel: ZipLibreViewModel) {
                             onTogglePassword = viewModel::toggleUsePassword,
                             onPasswordChange = viewModel::updatePassword,
                             onSelectSplit = viewModel::selectSplitOption,
+                            onToggleDeleteOriginals = viewModel::toggleDeleteOriginals,
                             onToggleAdvanced = viewModel::toggleAdvancedOptions,
                             onCompress = viewModel::startCompression
                         )
@@ -285,6 +286,7 @@ private fun ZipLibreApp(viewModel: ZipLibreViewModel) {
                             onVerifyIntegrity = { viewModel.verifyOpenedArchive() },
                             onShareArchive = viewModel::shareOpenedArchive,
                             onOpenSingleEntry = { entry -> viewModel.openSingleArchiveEntry(entry) },
+                            onUnlockArchive = viewModel::requestUnlockArchive,
                             onOpenHistoryEntry = viewModel::openHistoryEntry,
                             onShareHistoryEntry = viewModel::shareHistoryEntry
                         )

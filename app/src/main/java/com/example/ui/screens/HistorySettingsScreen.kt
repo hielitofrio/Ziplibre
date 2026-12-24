@@ -74,10 +74,20 @@ fun HistorySettingsScreen(
             HistoryFilter.ALL -> history
             HistoryFilter.COMPRESSED -> history.filter { it.operationType == ArchiveHistoryEntity.OPERATION_COMPRESSED }
             HistoryFilter.EXTRACTED -> history.filter { it.operationType == ArchiveHistoryEntity.OPERATION_EXTRACTED }
-            HistoryFilter.ZIP -> history.filter { it.formatName.equals("ZIP", ignoreCase = true) }
+            HistoryFilter.ZIP -> history.filter {
+                it.formatName.equals("ZIP", ignoreCase = true) ||
+                    it.formatName.equals("CBZ", ignoreCase = true)
+            }
+            HistoryFilter.ZLB -> history.filter {
+                it.formatName.equals("ZLB", ignoreCase = true)
+            }
             HistoryFilter.TAR_GZ -> history.filter {
                 it.formatName.equals("TAR", ignoreCase = true) ||
                     it.formatName.equals("TAR.GZ", ignoreCase = true) ||
+                    it.formatName.equals("TGZ", ignoreCase = true) ||
+                    it.formatName.equals("TAR.XZ", ignoreCase = true) ||
+                    it.formatName.equals("TXZ", ignoreCase = true) ||
+                    it.formatName.equals("XZ", ignoreCase = true) ||
                     it.formatName.equals("GZ", ignoreCase = true)
             }
         }

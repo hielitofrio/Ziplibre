@@ -160,7 +160,7 @@ fun HomeScreen(
                             shape = RoundedCornerShape(20.dp)
                         ) {
                             Text(
-                                text = "ZIP · TAR · TAR.GZ · GZ",
+                                text = "ZIP · ZLB · TAR.XZ · TAR.GZ · +4",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -192,7 +192,7 @@ fun HomeScreen(
                 ) {
                     MegaActionCard(
                         title = "Comprimir",
-                        subtitle = "Archivos o carpetas a ZIP, TAR o GZ",
+                        subtitle = "ZIP, ZLB seguro, TAR.XZ y más",
                         icon = Icons.Rounded.Archive,
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = Color.White,
@@ -336,11 +336,16 @@ fun HomeScreen(
                                 textAlign = TextAlign.Center
                             )
                             Spacer(modifier = Modifier.height(14.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
                                 FormatBadge("ZIP")
+                                FormatBadge("ZLB")
+                                FormatBadge("TAR.XZ")
                                 FormatBadge("TAR.GZ")
-                                FormatBadge("TAR")
-                                FormatBadge("GZ")
+                                FormatBadge("CBZ")
+                                FormatBadge("XZ")
                             }
                             Spacer(modifier = Modifier.height(10.dp))
                             TextButton(

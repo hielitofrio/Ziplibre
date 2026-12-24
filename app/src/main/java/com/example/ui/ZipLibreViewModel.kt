@@ -46,8 +46,9 @@ enum class HistoryFilter(val label: String) {
     ALL("Todos"),
     COMPRESSED("Comprimidos"),
     EXTRACTED("Extraídos"),
-    ZIP("ZIP"),
-    TAR_GZ("TAR / GZ")
+    ZIP("ZIP / CBZ"),
+    ZLB("ZLB"),
+    TAR_GZ("TAR / XZ / GZ")
 }
 
 data class PasswordPromptState(
@@ -60,6 +61,7 @@ data class PasswordPromptState(
 )
 
 enum class PasswordPurpose {
+    UNLOCK_ARCHIVE,
     EXTRACT_ALL,
     EXTRACT_SINGLE,
     VERIFY
@@ -75,6 +77,7 @@ data class ZipLibreUiState(
     val usePassword: Boolean = false,
     val password: String = "",
     val splitOption: SplitOption = SplitOption.NONE,
+    val deleteOriginalsAfterCompress: Boolean = false,
     val advancedExpanded: Boolean = false,
     val compressionResult: CompressionResult? = null,
     // Extract / Browser state
@@ -158,9 +161,7 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
                         } else {
                             state.archiveName
                         }
-                        val adjustedFormat = if (merged.size > 1 && state.selectedFormat == ArchiveFormat.GZ) {
-                            ArchiveFormat.TAR_GZ
-                        } else state.selectedFormat
+                        val adjustedFormat = resolveEffectiveFormat(state.selectedFormat, merged.size)
                         state.copy(
                             selectedItems = merged,
                             archiveName = suggestedName,
@@ -168,10 +169,15 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
                             activeTab = if (navigateToCompress) AppTab.COMPRESS else state.activeTab
                         )
                     }
-                    if (newItems.size > 1 && _uiState.value.selectedFormat == ArchiveFormat.TAR_GZ &&
-                        preferences.value.defaultFormat == ArchiveFormat.GZ
+                    val currentFormat = _uiState.value.selectedFormat
+                    if (newItems.size > 1 && preferences.value.defaultFormat == ArchiveFormat.GZ &&
+                        currentFormat == ArchiveFormat.TAR_GZ
                     ) {
                         showMessage("Se cambió a TAR.GZ para incluir varios archivos.")
+                    } else if (newItems.size > 1 && preferences.value.defaultFormat == ArchiveFormat.XZ &&
+                        currentFormat == ArchiveFormat.TAR_XZ
+                    ) {
+                        showMessage("Se cambió a TAR.XZ para incluir varios archivos.")
                     }
                 }
                 .onFailure {
@@ -193,9 +199,7 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
                     _uiState.update { state ->
                         val existingIds = state.selectedItems.mapTo(mutableSetOf()) { it.id }
                         val merged = state.selectedItems + items.filter { it.id !in existingIds }
-                        val adjustedFormat = if (merged.size > 1 && state.selectedFormat == ArchiveFormat.GZ) {
-                            ArchiveFormat.TAR_GZ
-                        } else state.selectedFormat
+                        val adjustedFormat = resolveEffectiveFormat(state.selectedFormat, merged.size)
                         state.copy(
                             isLoadingArchive = false,
                             selectedItems = merged,
@@ -258,8 +262,21 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(splitOption = option) }
     }
 
+    fun toggleDeleteOriginals(enabled: Boolean) {
+        _uiState.update { it.copy(deleteOriginalsAfterCompress = enabled) }
+    }
+
     fun toggleAdvancedOptions() {
         _uiState.update { it.copy(advancedExpanded = !it.advancedExpanded) }
+    }
+
+    private fun resolveEffectiveFormat(format: ArchiveFormat, itemCount: Int): ArchiveFormat {
+        if (itemCount <= 1 || format.supportsMultiFile) return format
+        return when (format) {
+            ArchiveFormat.XZ -> ArchiveFormat.TAR_XZ
+            ArchiveFormat.GZ -> ArchiveFormat.TAR_GZ
+            else -> format
+        }
     }
 
     fun startCompression() {
@@ -273,9 +290,7 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
-        val effectiveFormat = if (state.selectedFormat == ArchiveFormat.GZ && state.selectedItems.size > 1) {
-            ArchiveFormat.TAR_GZ
-        } else state.selectedFormat
+        val effectiveFormat = resolveEffectiveFormat(state.selectedFormat, state.selectedItems.size)
         val effectivePassword = if (effectiveFormat.supportsPassword && state.usePassword) state.password else ""
         val effectiveSplit = if (effectiveFormat.supportsSplit) state.splitOption else SplitOption.NONE
 
@@ -289,6 +304,7 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
                     strength = state.selectedStrength,
                     password = effectivePassword,
                     splitOption = effectiveSplit,
+                    deleteOriginals = state.deleteOriginalsAfterCompress,
                     onProgress = { progress ->
                         _uiState.update { it.copy(activeProgress = progress) }
                     }
@@ -340,7 +356,8 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
                 archiveName = FormatUtils.defaultArchiveName(),
                 password = "",
                 usePassword = false,
-                splitOption = SplitOption.NONE
+                splitOption = SplitOption.NONE,
+                deleteOriginalsAfterCompress = false
             )
         }
     }
@@ -729,10 +746,63 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun requestUnlockArchive() {
+        val archive = _uiState.value.openedArchive ?: return
+        _uiState.update {
+            it.copy(
+                passwordPrompt = PasswordPromptState(
+                    archiveName = archive.displayName,
+                    purpose = PasswordPurpose.UNLOCK_ARCHIVE
+                )
+            )
+        }
+    }
+
+    private fun unlockOpenedArchive(inputPassword: String) {
+        val archive = _uiState.value.openedArchive ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingArchive = true) }
+            try {
+                val unlocked = engine.openLocalArchive(
+                    file = archive.localFile,
+                    sourceUri = archive.sourceUri,
+                    displayName = archive.displayName,
+                    format = archive.format,
+                    password = inputPassword
+                )
+                _uiState.update {
+                    it.copy(
+                        isLoadingArchive = false,
+                        openedArchive = unlocked,
+                        currentBrowserPath = "",
+                        browserSearchQuery = "",
+                        selectedEntryPaths = emptySet()
+                    )
+                }
+            } catch (_: WrongPasswordException) {
+                _uiState.update {
+                    it.copy(
+                        isLoadingArchive = false,
+                        passwordPrompt = PasswordPromptState(
+                            archiveName = archive.displayName,
+                            error = "Contraseña incorrecta. Inténtalo de nuevo.",
+                            purpose = PasswordPurpose.UNLOCK_ARCHIVE
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isLoadingArchive = false) }
+                showMessage("No se pudo desbloquear el archivo: ${e.localizedMessage ?: "inténtalo de nuevo"}")
+            }
+        }
+    }
+
     fun submitPassword(inputPassword: String) {
         val prompt = _uiState.value.passwordPrompt ?: return
         _uiState.update { it.copy(passwordPrompt = null) }
         when (prompt.purpose) {
+            PasswordPurpose.UNLOCK_ARCHIVE -> unlockOpenedArchive(inputPassword)
+
             PasswordPurpose.EXTRACT_ALL -> {
                 val tree = prompt.pendingTreeUri
                 if (tree != null) {

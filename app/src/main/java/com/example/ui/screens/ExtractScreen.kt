@@ -97,6 +97,7 @@ fun ExtractScreen(
     onVerifyIntegrity: () -> Unit,
     onShareArchive: () -> Unit,
     onOpenSingleEntry: (ArchiveEntryInfo) -> Unit,
+    onUnlockArchive: () -> Unit,
     onOpenHistoryEntry: (ArchiveHistoryEntity) -> Unit,
     onShareHistoryEntry: (ArchiveHistoryEntity) -> Unit,
     modifier: Modifier = Modifier
@@ -171,16 +172,23 @@ fun ExtractScreen(
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Compatible con ZIP (incluidos con contraseña), TAR, TAR.GZ, TGZ, GZ, CBZ y JAR.",
+                                text = "Compatible con ZIP, ZLB (propio con seguridad opcional), TAR.XZ, TAR.GZ, TAR, CBZ, XZ, GZ y JAR.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center
                             )
                             Spacer(modifier = Modifier.height(14.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
                                 FormatBadge("ZIP")
+                                FormatBadge("ZLB")
+                                FormatBadge("TAR.XZ")
                                 FormatBadge("TAR.GZ")
                                 FormatBadge("TAR")
+                                FormatBadge("CBZ")
+                                FormatBadge("XZ")
                                 FormatBadge("GZ")
                             }
                             Spacer(modifier = Modifier.height(20.dp))
@@ -453,92 +461,152 @@ fun ExtractScreen(
                     }
                 }
 
-                // Search bar
-                item {
-                    OutlinedTextField(
-                        value = state.browserSearchQuery,
-                        onValueChange = onSearchChange,
-                        placeholder = { Text("Buscar dentro del archivo…") },
-                        singleLine = true,
-                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                        trailingIcon = if (state.browserSearchQuery.isNotEmpty()) {
-                            {
-                                IconButton(onClick = { onSearchChange("") }) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Limpiar búsqueda")
+                val isLockedWithoutEntries = archive.isEncrypted && archive.entries.isEmpty()
+
+                if (isLockedWithoutEntries) {
+                    item {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(20.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(20.dp))
+                                    .padding(horizontal = 24.dp, vertical = 28.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(MaterialTheme.colorScheme.secondaryContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = "Archivo cifrado",
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Text(
+                                    text = "Archivo protegido con contraseña",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Este contenedor .zlb usa cifrado AES-256-GCM. Introduce la contraseña para ver y extraer su contenido.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(modifier = Modifier.height(18.dp))
+                                Button(
+                                    onClick = onUnlockArchive,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(50.dp)
+                                        .testTag("unlock_archive_button"),
+                                    shape = RoundedCornerShape(14.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Desbloquear con contraseña", fontWeight = FontWeight.Bold)
                                 }
                             }
-                        } else null,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("browser_search_input")
-                    )
-                }
-
-                // Breadcrumb bar
-                if (state.browserSearchQuery.isBlank()) {
+                        }
+                    }
+                } else {
+                    // Search bar
                     item {
-                        Row(
+                        OutlinedTextField(
+                            value = state.browserSearchQuery,
+                            onValueChange = onSearchChange,
+                            placeholder = { Text("Buscar dentro del archivo…") },
+                            singleLine = true,
+                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                            trailingIcon = if (state.browserSearchQuery.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { onSearchChange("") }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Limpiar búsqueda")
+                                    }
+                                }
+                            } else null,
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (state.currentBrowserPath.isNotEmpty()) {
-                                IconButton(onClick = onNavigateUp) {
-                                    Icon(
-                                        Icons.AutoMirrored.Rounded.ArrowBack,
-                                        contentDescription = "Subir una carpeta"
+                                .testTag("browser_search_input")
+                        )
+                    }
+
+                    // Breadcrumb bar
+                    if (state.browserSearchQuery.isBlank()) {
+                        item {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (state.currentBrowserPath.isNotEmpty()) {
+                                    IconButton(onClick = onNavigateUp) {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.ArrowBack,
+                                            contentDescription = "Subir una carpeta"
+                                        )
+                                    }
+                                }
+                                TextButton(onClick = { onNavigateToFolder("") }) {
+                                    Text(
+                                        text = "Raíz",
+                                        fontWeight = if (state.currentBrowserPath.isEmpty()) FontWeight.Bold else FontWeight.Normal
                                     )
                                 }
-                            }
-                            TextButton(onClick = { onNavigateToFolder("") }) {
-                                Text(
-                                    text = "Raíz",
-                                    fontWeight = if (state.currentBrowserPath.isEmpty()) FontWeight.Bold else FontWeight.Normal
-                                )
-                            }
-                            if (state.currentBrowserPath.isNotEmpty()) {
-                                val segments = state.currentBrowserPath.split('/')
-                                var acc = ""
-                                segments.forEachIndexed { idx, seg ->
-                                    acc = if (acc.isEmpty()) seg else "$acc/$seg"
-                                    val target = acc
-                                    Icon(
-                                        Icons.Rounded.ChevronRight,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    TextButton(onClick = { onNavigateToFolder(target) }) {
-                                        Text(
-                                            text = seg,
-                                            fontWeight = if (idx == segments.lastIndex) FontWeight.Bold else FontWeight.Normal
+                                if (state.currentBrowserPath.isNotEmpty()) {
+                                    val segments = state.currentBrowserPath.split('/')
+                                    var acc = ""
+                                    segments.forEachIndexed { idx, seg ->
+                                        acc = if (acc.isEmpty()) seg else "$acc/$seg"
+                                        val target = acc
+                                        Icon(
+                                            Icons.Rounded.ChevronRight,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp)
                                         )
+                                        TextButton(onClick = { onNavigateToFolder(target) }) {
+                                            Text(
+                                                text = seg,
+                                                fontWeight = if (idx == segments.lastIndex) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
 
-                if (visibleRows.isEmpty()) {
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 32.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = if (state.browserSearchQuery.isNotBlank()) "No se encontraron coincidencias."
-                                else "Esta carpeta está vacía.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                    if (visibleRows.isEmpty()) {
+                        item {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 32.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (state.browserSearchQuery.isNotBlank()) "No se encontraron coincidencias."
+                                    else "Esta carpeta está vacía.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
-                    }
-                } else {
+                    } else {
                     items(visibleRows, key = { it.path }) { row ->
                         val isSelected = row.path in state.selectedEntryPaths
                         val visual = fileVisualForName(row.name, row.isDirectory)
@@ -631,6 +699,7 @@ fun ExtractScreen(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }

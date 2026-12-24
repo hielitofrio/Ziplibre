@@ -10,7 +10,8 @@ enum class ArchiveFormat(
     val supportsPassword: Boolean,
     val supportsCompressionLevel: Boolean,
     val supportsMultiFile: Boolean,
-    val supportsSplit: Boolean
+    val supportsSplit: Boolean,
+    val isCustomFormat: Boolean = false
 ) {
     ZIP(
         label = "ZIP",
@@ -20,6 +21,25 @@ enum class ArchiveFormat(
         supportsCompressionLevel = true,
         supportsMultiFile = true,
         supportsSplit = true
+    ),
+    ZLB(
+        label = "ZLB",
+        extension = "zlb",
+        shortDesc = "Propio · Seguridad opcional",
+        supportsPassword = true,
+        supportsCompressionLevel = true,
+        supportsMultiFile = true,
+        supportsSplit = false,
+        isCustomFormat = true
+    ),
+    TAR_XZ(
+        label = "TAR.XZ",
+        extension = "tar.xz",
+        shortDesc = "Ultra compresión LZMA2",
+        supportsPassword = false,
+        supportsCompressionLevel = true,
+        supportsMultiFile = true,
+        supportsSplit = false
     ),
     TAR_GZ(
         label = "TAR.GZ",
@@ -39,26 +59,51 @@ enum class ArchiveFormat(
         supportsMultiFile = true,
         supportsSplit = false
     ),
+    CBZ(
+        label = "CBZ",
+        extension = "cbz",
+        shortDesc = "Álbum de fotos o cómic",
+        supportsPassword = true,
+        supportsCompressionLevel = true,
+        supportsMultiFile = true,
+        supportsSplit = false
+    ),
+    XZ(
+        label = "XZ",
+        extension = "xz",
+        shortDesc = "1 archivo · Máximo ahorro",
+        supportsPassword = false,
+        supportsCompressionLevel = true,
+        supportsMultiFile = false,
+        supportsSplit = false
+    ),
     GZ(
         label = "GZ",
         extension = "gz",
-        shortDesc = "Comprimir un solo archivo",
+        shortDesc = "1 archivo · Rápido y ligero",
         supportsPassword = false,
         supportsCompressionLevel = true,
         supportsMultiFile = false,
         supportsSplit = false
     );
 
+    val isZipBased: Boolean
+        get() = this == ZIP || this == CBZ
+
     companion object {
         fun detectFromName(name: String): ArchiveFormat? {
             val lower = name.lowercase()
             return when {
+                lower.endsWith(".zlb") -> ZLB
+                lower.endsWith(".tar.xz") || lower.endsWith(".txz") -> TAR_XZ
                 lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> TAR_GZ
-                lower.endsWith(".zip") || lower.endsWith(".cbz") ||
-                    lower.endsWith(".jar") || lower.endsWith(".apk") ||
-                    lower.endsWith(".epub") || lower.endsWith(".docx") ||
-                    lower.endsWith(".xlsx") || lower.endsWith(".pptx") -> ZIP
+                lower.endsWith(".cbz") -> CBZ
+                lower.endsWith(".zip") || lower.endsWith(".jar") ||
+                    lower.endsWith(".apk") || lower.endsWith(".epub") ||
+                    lower.endsWith(".docx") || lower.endsWith(".xlsx") ||
+                    lower.endsWith(".pptx") -> ZIP
                 lower.endsWith(".tar") -> TAR
+                lower.endsWith(".xz") -> XZ
                 lower.endsWith(".gz") -> GZ
                 else -> null
             }
@@ -154,6 +199,12 @@ data class CompressionProgress(
         }
 }
 
+data class OriginalsDeletionResult(
+    val attempted: Boolean,
+    val deletedCount: Int,
+    val failedCount: Int
+)
+
 data class CompressionResult(
     val primaryFile: File,
     val allVolumeFiles: List<File>,
@@ -165,7 +216,8 @@ data class CompressionResult(
     val isEncrypted: Boolean,
     val elapsedMillis: Long,
     val savedDisplayPath: String = "Download/ZipLibre/$displayName",
-    val savedMediaUri: String? = null
+    val savedMediaUri: String? = null,
+    val deletionResult: OriginalsDeletionResult? = null
 ) {
     val savedBytes: Long get() = (originalSizeBytes - compressedSizeBytes).coerceAtLeast(0L)
     val savedPercent: Int

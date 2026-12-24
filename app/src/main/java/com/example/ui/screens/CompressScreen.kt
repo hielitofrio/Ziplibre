@@ -32,10 +32,13 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.NoteAdd
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -85,11 +88,50 @@ fun CompressScreen(
     onTogglePassword: (Boolean) -> Unit,
     onPasswordChange: (String) -> Unit,
     onSelectSplit: (SplitOption) -> Unit,
+    onToggleDeleteOriginals: (Boolean) -> Unit,
     onToggleAdvanced: () -> Unit,
     onCompress: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var passwordVisible by remember { mutableStateOf(false) }
+    var confirmDeleteOriginalsDialog by remember { mutableStateOf(false) }
+
+    if (confirmDeleteOriginalsDialog) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteOriginalsDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary
+                )
+            },
+            title = { Text("¿Eliminar originales tras comprimir?") },
+            text = {
+                val count = state.selectedItems.size
+                Text(
+                    text = "Se intentarán borrar ${count} ${if (count == 1) "archivo original" else "archivos originales"} únicamente después de confirmar que el archivo comprimido se guardó correctamente en Descargas.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmDeleteOriginalsDialog = false
+                        onCompress()
+                    },
+                    modifier = Modifier.testTag("confirm_compress_delete_button")
+                ) {
+                    Text("Comprimir y borrar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteOriginalsDialog = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -310,6 +352,23 @@ fun CompressScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 FormatOptionCard(
+                                    format = ArchiveFormat.ZLB,
+                                    selected = state.selectedFormat == ArchiveFormat.ZLB,
+                                    onClick = { onSelectFormat(ArchiveFormat.ZLB) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FormatOptionCard(
+                                    format = ArchiveFormat.TAR_XZ,
+                                    selected = state.selectedFormat == ArchiveFormat.TAR_XZ,
+                                    onClick = { onSelectFormat(ArchiveFormat.TAR_XZ) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FormatOptionCard(
                                     format = ArchiveFormat.TAR_GZ,
                                     selected = state.selectedFormat == ArchiveFormat.TAR_GZ,
                                     onClick = { onSelectFormat(ArchiveFormat.TAR_GZ) },
@@ -327,6 +386,23 @@ fun CompressScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 FormatOptionCard(
+                                    format = ArchiveFormat.CBZ,
+                                    selected = state.selectedFormat == ArchiveFormat.CBZ,
+                                    onClick = { onSelectFormat(ArchiveFormat.CBZ) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FormatOptionCard(
+                                    format = ArchiveFormat.XZ,
+                                    selected = state.selectedFormat == ArchiveFormat.XZ,
+                                    onClick = { onSelectFormat(ArchiveFormat.XZ) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FormatOptionCard(
                                     format = ArchiveFormat.GZ,
                                     selected = state.selectedFormat == ArchiveFormat.GZ,
                                     onClick = { onSelectFormat(ArchiveFormat.GZ) },
@@ -335,7 +411,8 @@ fun CompressScreen(
                             }
                         }
 
-                        if (state.selectedFormat == ArchiveFormat.GZ && state.selectedItems.size > 1) {
+                        if (!state.selectedFormat.supportsMultiFile && state.selectedItems.size > 1) {
+                            val targetLabel = if (state.selectedFormat == ArchiveFormat.XZ) "TAR.XZ" else "TAR.GZ"
                             Spacer(modifier = Modifier.height(10.dp))
                             Row(
                                 modifier = Modifier
@@ -353,7 +430,184 @@ fun CompressScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "GZ guarda 1 solo archivo. Como elegiste varios, usaremos TAR.GZ automáticamente.",
+                                    text = "${state.selectedFormat.label} guarda 1 solo archivo. Como elegiste varios, usaremos $targetLabel automáticamente.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Inline optional security selector when custom format ZLB is selected
+                item {
+                    AnimatedVisibility(
+                        visible = state.selectedFormat == ArchiveFormat.ZLB,
+                        enter = expandVertically(),
+                        exit = shrinkVertically()
+                    ) {
+                        SectionCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(MaterialTheme.colorScheme.primaryContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Shield,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Seguridad de tu .zlb (opcional)",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "Formato propio de ZipLibre: elige si quieres protegerlo.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                SecurityModeOption(
+                                    title = "Sin contraseña",
+                                    subtitle = "Abierto y rápido",
+                                    icon = Icons.Rounded.LockOpen,
+                                    selected = !state.usePassword,
+                                    onClick = { onTogglePassword(false) },
+                                    testTag = "zlb_security_open",
+                                    modifier = Modifier.weight(1f)
+                                )
+                                SecurityModeOption(
+                                    title = "AES-256-GCM",
+                                    subtitle = "Con contraseña",
+                                    icon = Icons.Rounded.Lock,
+                                    selected = state.usePassword,
+                                    onClick = { onTogglePassword(true) },
+                                    testTag = "zlb_security_encrypted",
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            AnimatedVisibility(visible = state.usePassword) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = state.password,
+                                        onValueChange = onPasswordChange,
+                                        label = { Text("Contraseña para proteger el .zlb") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(14.dp),
+                                        visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                        trailingIcon = {
+                                            IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                                                Icon(
+                                                    imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                    contentDescription = if (passwordVisible) "Ocultar contraseña" else "Mostrar contraseña"
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("zlb_password_input")
+                                    )
+                                    Text(
+                                        text = "Incluye verificación anti-manipulación. Si olvidas la contraseña no podrá abrirse.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Always-accessible switch to delete original source files after verified compression
+                item {
+                    SectionCard {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onToggleDeleteOriginals(!state.deleteOriginalsAfterCompress) }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (state.deleteOriginalsAfterCompress) MaterialTheme.colorScheme.secondaryContainer
+                                        else MaterialTheme.colorScheme.surfaceVariant
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = null,
+                                    tint = if (state.deleteOriginalsAfterCompress) MaterialTheme.colorScheme.secondary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Eliminar originales al comprimir",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Libera espacio tras confirmar el guardado",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Switch(
+                                checked = state.deleteOriginalsAfterCompress,
+                                onCheckedChange = onToggleDeleteOriginals,
+                                modifier = Modifier.testTag("delete_originals_switch")
+                            )
+                        }
+                        AnimatedVisibility(visible = state.deleteOriginalsAfterCompress) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 10.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f))
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Info,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Solo se borrarán si el archivo comprimido queda guardado correctamente en Download/ZipLibre.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer
                                 )
@@ -444,8 +698,8 @@ fun CompressScreen(
                                     }
                                 }
 
-                                // Password protection (ZIP)
-                                if (state.selectedFormat.supportsPassword) {
+                                // Password protection (ZIP / CBZ; ZLB uses the inline security card above)
+                                if (state.selectedFormat.supportsPassword && state.selectedFormat != ArchiveFormat.ZLB) {
                                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Row(
@@ -481,7 +735,7 @@ fun CompressScreen(
                                             OutlinedTextField(
                                                 value = state.password,
                                                 onValueChange = onPasswordChange,
-                                                label = { Text("Contraseña para abrir el ZIP") },
+                                                label = { Text("Contraseña para abrir el ${state.selectedFormat.label}") },
                                                 singleLine = true,
                                                 shape = RoundedCornerShape(14.dp),
                                                 visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
@@ -543,7 +797,13 @@ fun CompressScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
                     Button(
-                        onClick = onCompress,
+                        onClick = {
+                            if (state.deleteOriginalsAfterCompress) {
+                                confirmDeleteOriginalsDialog = true
+                            } else {
+                                onCompress()
+                            }
+                        },
                         enabled = state.selectedItems.isNotEmpty(),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -613,6 +873,7 @@ private fun FormatOptionCard(
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -630,6 +891,26 @@ private fun FormatOptionCard(
                     modifier = Modifier.size(13.dp)
                 )
             }
+            if (format.isCustomFormat) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (selected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.secondaryContainer
+                        )
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "Propio",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (selected) MaterialTheme.colorScheme.onPrimary
+                        else MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1
+                    )
+                }
+            }
         }
         Text(
             text = format.shortDesc,
@@ -637,5 +918,57 @@ private fun FormatOptionCard(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 2
         )
+    }
+}
+
+@Composable
+private fun SecurityModeOption(
+    title: String,
+    subtitle: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    val bg = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+    val border = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+    val fg = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+
+    Row(
+        modifier = modifier
+            .height(58.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(bg)
+            .border(width = if (selected) 2.dp else 1.dp, color = border, shape = RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp)
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }

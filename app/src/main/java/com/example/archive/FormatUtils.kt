@@ -50,10 +50,15 @@ object FormatUtils {
             val lower = stripped.lowercase()
             val next = when {
                 lower.endsWith(".tar.gz") -> stripped.dropLast(7)
+                lower.endsWith(".tar.xz") -> stripped.dropLast(7)
                 lower.endsWith(".tgz") -> stripped.dropLast(4)
+                lower.endsWith(".txz") -> stripped.dropLast(4)
                 lower.endsWith(".zip") -> stripped.dropLast(4)
+                lower.endsWith(".zlb") -> stripped.dropLast(4)
+                lower.endsWith(".cbz") -> stripped.dropLast(4)
                 lower.endsWith(".tar") -> stripped.dropLast(4)
                 lower.endsWith(".gz") -> stripped.dropLast(3)
+                lower.endsWith(".xz") -> stripped.dropLast(3)
                 else -> break
             }.trim().trimEnd('.')
             stripped = next
@@ -67,6 +72,8 @@ object FormatUtils {
         val lower = fileName.lowercase()
         return when {
             lower.endsWith(".tar.gz") || lower.endsWith(".gz") || lower.endsWith(".tgz") -> "application/gzip"
+            lower.endsWith(".tar.xz") || lower.endsWith(".xz") || lower.endsWith(".txz") -> "application/octet-stream"
+            lower.endsWith(".zlb") || lower.endsWith(".cbz") -> "application/octet-stream"
             lower.endsWith(".tar") -> "application/x-tar"
             lower.endsWith(".zip") -> "application/zip"
             lower.contains(Regex("\\.z\\d{2}$")) -> "application/octet-stream"
@@ -78,10 +85,14 @@ object FormatUtils {
         val lower = name.lowercase()
         return when {
             lower.endsWith(".tar.gz") -> name.dropLast(7)
+            lower.endsWith(".tar.xz") -> name.dropLast(7)
             lower.endsWith(".tgz") -> name.dropLast(4)
+            lower.endsWith(".txz") -> name.dropLast(4)
             lower.endsWith(".zip") -> name.dropLast(4)
+            lower.endsWith(".zlb") -> name.dropLast(4)
             lower.endsWith(".tar") -> name.dropLast(4)
             lower.endsWith(".gz") -> name.dropLast(3)
+            lower.endsWith(".xz") -> name.dropLast(3)
             lower.endsWith(".cbz") -> name.dropLast(4)
             lower.endsWith(".jar") -> name.dropLast(4)
             else -> name

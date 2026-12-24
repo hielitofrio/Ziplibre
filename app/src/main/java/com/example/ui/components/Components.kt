@@ -93,7 +93,7 @@ fun fileVisualForName(name: String, isDirectory: Boolean = false): FileVisual {
     if (isDirectory) return FileVisual(Icons.Rounded.Folder, AccentAmber)
     val ext = name.substringAfterLast('.', "").lowercase()
     return when (ext) {
-        "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "cbz", "jar", "apk" ->
+        "zip", "zlb", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "txz", "cbz", "jar", "apk" ->
             FileVisual(Icons.Rounded.FolderZip, Color(0xFF1E40AF))
         "jpg", "jpeg", "png", "webp", "gif", "heic", "svg" ->
             FileVisual(Icons.Rounded.Image, AccentEmerald)
@@ -121,15 +121,21 @@ fun FormatBadge(
 ) {
     val bgColor = when (formatLabel.uppercase()) {
         "ZIP" -> MaterialTheme.colorScheme.primaryContainer
+        "ZLB" -> MaterialTheme.colorScheme.primary
+        "TAR.XZ", "TXZ", "XZ" -> MaterialTheme.colorScheme.secondaryContainer
         "TAR.GZ", "TGZ" -> MaterialTheme.colorScheme.tertiaryContainer
         "TAR" -> MaterialTheme.colorScheme.secondaryContainer
+        "CBZ" -> MaterialTheme.colorScheme.tertiaryContainer
         "GZ" -> MaterialTheme.colorScheme.surfaceVariant
         else -> MaterialTheme.colorScheme.primaryContainer
     }
     val fgColor = when (formatLabel.uppercase()) {
         "ZIP" -> MaterialTheme.colorScheme.onPrimaryContainer
+        "ZLB" -> MaterialTheme.colorScheme.onPrimary
+        "TAR.XZ", "TXZ", "XZ" -> MaterialTheme.colorScheme.onSecondaryContainer
         "TAR.GZ", "TGZ" -> MaterialTheme.colorScheme.onTertiaryContainer
         "TAR" -> MaterialTheme.colorScheme.onSecondaryContainer
+        "CBZ" -> MaterialTheme.colorScheme.onTertiaryContainer
         "GZ" -> MaterialTheme.colorScheme.onSurfaceVariant
         else -> MaterialTheme.colorScheme.onPrimaryContainer
     }
@@ -518,6 +524,44 @@ fun CompressionResultDialog(
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                             color = MaterialTheme.colorScheme.onTertiaryContainer,
                             modifier = Modifier.testTag("result_saved_path_text")
+                        )
+                    }
+                }
+                result.deletionResult?.takeIf { it.attempted }?.let { del ->
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val hasFailure = del.failedCount > 0
+                    val delBg = if (hasFailure) {
+                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
+                    val delFg = if (hasFailure) {
+                        MaterialTheme.colorScheme.onSecondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    val delText = when {
+                        del.deletedCount > 0 && del.failedCount == 0 ->
+                            "${del.deletedCount} ${if (del.deletedCount == 1) "archivo original eliminado" else "archivos originales eliminados"}."
+                        del.deletedCount > 0 && del.failedCount > 0 ->
+                            "${del.deletedCount} ${if (del.deletedCount == 1) "original eliminado" else "originales eliminados"} · ${del.failedCount} protegido(s) por el sistema."
+                        else ->
+                            "El sistema no permitió borrar ${del.failedCount} ${if (del.failedCount == 1) "archivo original" else "archivos originales"}."
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(delBg)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("result_deletion_status_row"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = delText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = delFg
                         )
                     }
                 }

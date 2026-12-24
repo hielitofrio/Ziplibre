@@ -530,7 +530,7 @@ fun CompressScreen(
                                             .testTag("zlb_password_input")
                                     )
                                     Text(
-                                        text = "Incluye verificación anti-manipulación. Si olvidas la contraseña no podrá abrirse.",
+                                        text = "Protegido con 600.000 iteraciones PBKDF2 y verificación anti-manipulación. Si olvidas la contraseña no podrá abrirse.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -719,7 +719,7 @@ fun CompressScreen(
                                                     style = MaterialTheme.typography.titleSmall
                                                 )
                                                 Text(
-                                                    text = "Cifrado seguro AES-256",
+                                                    text = "AES-256 estándar ZIP (para 600.000 iteraciones usa .zlb)",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )

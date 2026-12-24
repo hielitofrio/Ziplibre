@@ -175,6 +175,12 @@ class ArchiveCodecTest {
             assertTrue(header!!.isEncrypted)
             assertTrue(header.isCompressed)
 
+            // Verify the security header stores >= 600,000 PBKDF2 iterations (offset 8B header + 16B salt = 24)
+            assertTrue("Expected >= 600,000 default iterations", ZlbCodec.DEFAULT_ITERATIONS >= 600_000)
+            val rawHeader = zlbFile.readBytes()
+            val storedIterations = java.nio.ByteBuffer.wrap(rawHeader, 24, 4).int
+            assertEquals(600_000, storedIterations)
+
             // Valid password recovers exact bytes
             val recovered = mutableMapOf<String, ByteArray>()
             ZlbCodec.openPayloadInputStream(zlbFile, password).second.use { input ->

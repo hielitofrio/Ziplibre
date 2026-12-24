@@ -49,7 +49,7 @@ object ZlbCodec {
     private const val BASE_NONCE_SIZE = 8
     private const val GCM_NONCE_SIZE = 12
     private const val GCM_TAG_BITS = 128
-    private const val DEFAULT_ITERATIONS = 100_000
+    internal const val DEFAULT_ITERATIONS = 600_000
     private const val CHUNK_SIZE = 64 * 1024
     private val ALREADY_COMPRESSED_EXTENSIONS = setOf(
         "zip", "zlb", "cbz", "gz", "tgz", "xz", "txz", "tar", "rar", "7z", "bz2", "zst"

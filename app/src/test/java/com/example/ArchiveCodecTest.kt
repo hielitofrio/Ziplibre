@@ -175,19 +175,23 @@ class ArchiveCodecTest {
             assertTrue(header!!.isEncrypted)
             assertTrue(header.isCompressed)
 
-            // Verify the security header stores >= 600,000 PBKDF2 iterations (offset 8B header + 16B salt = 24)
+            // Verify header strictly uses kdfId = 1 (PBKDF2WithHmacSHA256) and >= 600,000 iterations
             assertTrue("Expected >= 600,000 default iterations", ZlbCodec.DEFAULT_ITERATIONS >= 600_000)
             val rawHeader = zlbFile.readBytes()
+            assertEquals("Expected KDF_PBKDF2_SHA256 (1)", 1, rawHeader[6].toInt())
             val storedIterations = java.nio.ByteBuffer.wrap(rawHeader, 24, 4).int
             assertEquals(600_000, storedIterations)
 
-            // Valid password recovers exact bytes
+            // Valid password recovers exact bytes (and record JVM timing for visibility)
+            val t0 = System.nanoTime()
             val recovered = mutableMapOf<String, ByteArray>()
             ZlbCodec.openPayloadInputStream(zlbFile, password).second.use { input ->
                 TarCodec.readEntries(input) { entry, stream ->
                     recovered[entry.name] = stream.readBytes()
                 }
             }
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            println("ZLB PBKDF2-SHA256 (600,000 iters) + decrypt + inflate took ${elapsedMs} ms on JVM")
             assertArrayEquals(payload, recovered["privado/datos.bin"])
 
             // Wrong password throws WrongPasswordException

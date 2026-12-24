@@ -191,8 +191,11 @@ class ArchiveEngine(private val context: Context) {
             val actualInputSize = maxOf(totalBytes, tracker.processedBytes)
             val savedInfo = saveVolumesToPublicDownloads(volumeFiles, format)
 
-            // Only delete original source files AFTER the archive is safely created & saved in Descargas.
-            val deletionResult = if (deleteOriginals && totalOutSize > 0L) {
+            // Only delete original source files AFTER every volume is verified saved with matching byte size.
+            val allSaved = savedInfo.savedVolumeCount == volumeFiles.size &&
+                totalOutSize > 0L &&
+                savedInfo.totalSavedBytes == totalOutSize
+            val deletionResult = if (deleteOriginals && allSaved) {
                 val urisToDelete = if (format.supportsMultiFile) {
                     dedupedItems.map { it.uri }
                 } else {
@@ -462,7 +465,30 @@ class ArchiveEngine(private val context: Context) {
         )
     }
 
+    fun deleteCachedOpenCopy(file: File?) {
+        if (file == null) return
+        runCatching {
+            val isManagedOpenTemp = file.parentFile?.canonicalFile == archivesDir.canonicalFile &&
+                file.name.startsWith("open_")
+            if (isManagedOpenTemp && file.exists()) {
+                file.delete()
+            }
+        }
+    }
+
+    private fun purgeStaleOpenCopies(maxAgeMillis: Long = 24L * 60L * 60L * 1000L) {
+        val cutoff = System.currentTimeMillis() - maxAgeMillis
+        runCatching {
+            archivesDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.name.startsWith("open_") && file.lastModified() < cutoff) {
+                    file.delete()
+                }
+            }
+        }
+    }
+
     suspend fun openArchiveFromUri(uri: Uri, password: String = ""): OpenedArchiveInfo = withContext(Dispatchers.IO) {
+        purgeStaleOpenCopies()
         val meta = queryDisplayMeta(uri)
         val displayName = meta.first.ifBlank { "archivo.zip" }
         val format = ArchiveFormat.detectFromName(displayName)
@@ -470,13 +496,19 @@ class ArchiveEngine(private val context: Context) {
             ?: throw UnsupportedFormatException("Formato no compatible. Usa ZIP, ZLB, TAR.XZ, TAR.GZ, TAR, CBZ, XZ o GZ.")
         val safeName = FormatUtils.sanitizeFileName(displayName)
         val cachedCopy = File(archivesDir, "open_${System.currentTimeMillis()}_$safeName")
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            BufferedOutputStream(FileOutputStream(cachedCopy), BUFFER_SIZE).use { output ->
-                input.copyTo(output, BUFFER_SIZE)
-            }
-        } ?: throw IllegalStateException("No se pudo abrir el archivo seleccionado")
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                BufferedOutputStream(FileOutputStream(cachedCopy), BUFFER_SIZE).use { output ->
+                    input.copyTo(output, BUFFER_SIZE)
+                    output.flush()
+                }
+            } ?: throw IllegalStateException("No se pudo abrir el archivo seleccionado")
 
-        openLocalArchive(cachedCopy, uri, displayName, format, password)
+            openLocalArchive(cachedCopy, uri, displayName, format, password)
+        } catch (t: Throwable) {
+            cachedCopy.delete()
+            throw t
+        }
     }
 
     suspend fun openLocalArchive(
@@ -631,7 +663,7 @@ class ArchiveEngine(private val context: Context) {
             format = format,
             archiveSizeBytes = file.length(),
             totalUncompressedBytes = sorted.filterNot { it.isDirectory }.sumOf { it.sizeBytes },
-            isEncrypted = false,
+            isEncrypted = isEncrypted,
             entries = sorted
         )
     }
@@ -925,7 +957,9 @@ class ArchiveEngine(private val context: Context) {
     private data class SavedPublicInfo(
         val primaryDisplayName: String,
         val displayPath: String,
-        val primaryUri: Uri?
+        val primaryUri: Uri?,
+        val savedVolumeCount: Int,
+        val totalSavedBytes: Long
     )
 
     private fun saveVolumesToPublicDownloads(
@@ -937,29 +971,49 @@ class ArchiveEngine(private val context: Context) {
         var primaryUri: Uri? = null
         var firstActualPath = "$PUBLIC_DOWNLOAD_PATH_LABEL/$primaryName"
         var hasMainArchive = false
+        val savedEntries = mutableListOf<SavedEntry>()
+        var totalSavedBytes = 0L
 
-        volumeFiles.forEach { file ->
-            val isSplitPart = splitRegex.matches(file.name)
-            val targetName = if (isSplitPart) {
-                file.name
-            } else {
-                FormatUtils.ensureExtension(file.name, format)
+        try {
+            volumeFiles.forEach { file ->
+                val isSplitPart = splitRegex.matches(file.name)
+                val targetName = if (isSplitPart) {
+                    file.name
+                } else {
+                    FormatUtils.ensureExtension(file.name, format)
+                }
+                val saved = saveFileToPublicDownloads(
+                    sourceFile = file,
+                    desiredFileName = targetName,
+                    subDirectory = ""
+                )
+                savedEntries.add(saved)
+                totalSavedBytes += saved.savedBytes
+                if (!isSplitPart && !hasMainArchive) {
+                    primaryName = saved.fileName
+                    primaryUri = saved.uri
+                    firstActualPath = saved.displayPath
+                    hasMainArchive = true
+                } else if (!hasMainArchive && primaryUri == null) {
+                    primaryName = saved.fileName
+                    primaryUri = saved.uri
+                    firstActualPath = saved.displayPath
+                }
             }
-            val saved = saveFileToPublicDownloads(
-                sourceFile = file,
-                desiredFileName = targetName,
-                subDirectory = ""
-            )
-            if (!isSplitPart && !hasMainArchive) {
-                primaryName = saved.fileName
-                primaryUri = saved.uri
-                firstActualPath = saved.displayPath
-                hasMainArchive = true
-            } else if (!hasMainArchive && primaryUri == null) {
-                primaryName = saved.fileName
-                primaryUri = saved.uri
-                firstActualPath = saved.displayPath
+        } catch (t: Throwable) {
+            // Roll back any already-saved volumes from this batch so originals are never deleted
+            // against a partial save and no broken splits remain in Descargas.
+            savedEntries.forEach { entry ->
+                runCatching {
+                    val uri = entry.uri
+                    if (uri != null && uri.scheme == "content") {
+                        context.contentResolver.delete(uri, null, null)
+                    } else if (uri != null && uri.scheme == "file") {
+                        uri.path?.let { File(it).delete() }
+                    }
+                }
             }
+            throw t
         }
 
         val displayPath = if (volumeFiles.size > 1) {
@@ -970,14 +1024,17 @@ class ArchiveEngine(private val context: Context) {
         return SavedPublicInfo(
             primaryDisplayName = primaryName,
             displayPath = displayPath,
-            primaryUri = primaryUri
+            primaryUri = primaryUri,
+            savedVolumeCount = savedEntries.size,
+            totalSavedBytes = totalSavedBytes
         )
     }
 
     private data class SavedEntry(
         val fileName: String,
         val displayPath: String,
-        val uri: Uri?
+        val uri: Uri?,
+        val savedBytes: Long
     )
 
     private fun saveFileToPublicDownloads(
@@ -1029,13 +1086,18 @@ class ArchiveEngine(private val context: Context) {
                 SavedEntry(
                     fileName = verified.first,
                     displayPath = "${verified.second.trimEnd('/')}/${verified.first}",
-                    uri = insertedUri
+                    uri = insertedUri,
+                    savedBytes = copiedBytes
                 )
             } catch (t: Throwable) {
                 resolver.delete(insertedUri, null, null)
                 throw t
             }
         } else {
+            val sourceSize = sourceFile.length()
+            if (sourceSize <= 0L) {
+                throw IllegalStateException("El archivo comprimido quedó vacío antes de guardarse")
+            }
             val baseDir = File(
                 context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir,
                 if (cleanSub.isEmpty()) PUBLIC_DOWNLOAD_SUBDIR else "$PUBLIC_DOWNLOAD_SUBDIR/$cleanSub"
@@ -1051,16 +1113,27 @@ class ArchiveEngine(private val context: Context) {
                     i++
                 }
             }
-            BufferedInputStream(FileInputStream(sourceFile), BUFFER_SIZE).use { input ->
-                BufferedOutputStream(FileOutputStream(target), BUFFER_SIZE).use { output ->
-                    input.copyTo(output, BUFFER_SIZE)
+            try {
+                var copiedBytes = 0L
+                BufferedInputStream(FileInputStream(sourceFile), BUFFER_SIZE).use { input ->
+                    BufferedOutputStream(FileOutputStream(target), BUFFER_SIZE).use { output ->
+                        copiedBytes = input.copyTo(output, BUFFER_SIZE)
+                        output.flush()
+                    }
                 }
+                if (copiedBytes <= 0L || target.length() != sourceSize) {
+                    throw IllegalStateException("No se escribieron todos los datos al guardar $desiredFileName")
+                }
+                SavedEntry(
+                    fileName = target.name,
+                    displayPath = target.absolutePath,
+                    uri = Uri.fromFile(target),
+                    savedBytes = copiedBytes
+                )
+            } catch (t: Throwable) {
+                target.delete()
+                throw t
             }
-            SavedEntry(
-                fileName = target.name,
-                displayPath = target.absolutePath,
-                uri = Uri.fromFile(target)
-            )
         }
     }
 

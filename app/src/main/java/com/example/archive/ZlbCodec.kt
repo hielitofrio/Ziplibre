@@ -31,9 +31,12 @@ import javax.crypto.spec.SecretKeySpec
  * - Fixed 8-byte header: "ZLB1" + version(1) + flags(1) + kdfId(1) + reserved(1)
  * - Optional security block (only when FLAG_ENCRYPTED is set):
  *   salt(16) + iterations(4 BE) + baseNonce(8) + chunked AES-256-GCM framing
- * - Inner stream: POSIX USTAR TAR (with UTF-8 GNU LongLink), optionally DEFLATE-compressed.
+ * - Data flow on write: caller (TAR) -> DeflaterOutputStream (if compressed) ->
+ *   ChunkedGcmOutputStream (if encrypted) -> disk (compress-then-encrypt).
+ * - New encrypted ZLB1 files strictly require PBKDF2WithHmacSHA256 (kdfId = 1).
+ *   kdfId = 2 (PBKDF2WithHmacSHA1) is kept read-only solely for legacy archives.
  *
- * Works natively on Android API 24+ and standard JVMs with ~64 KB RAM overhead.
+ * Works natively on Android API 26+ (read-only legacy SHA-1 on API 24-25) with ~64 KB RAM overhead.
  */
 object ZlbCodec {
     private val MAGIC = byteArrayOf('Z'.code.toByte(), 'L'.code.toByte(), 'B'.code.toByte(), '1'.code.toByte())
@@ -204,6 +207,7 @@ object ZlbCodec {
             } else {
                 rawOut
             }
+            // Data flows caller -> DeflaterOutputStream (compress) -> framedOut (encrypt) -> rawOut.
             if (useCompression) {
                 DeflaterOutputStream(framedOut, Deflater(deflaterLevel, true), CHUNK_SIZE)
             } else {
@@ -248,12 +252,19 @@ object ZlbCodec {
         }
     }
 
+    /**
+     * New encrypted ZLB1 files strictly require PBKDF2WithHmacSHA256 — no silent
+     * downgrade to SHA-1 is permitted on write.
+     */
     private fun selectBestKdfId(): Byte {
         return try {
             SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
             KDF_PBKDF2_SHA256
-        } catch (_: Exception) {
-            KDF_PBKDF2_SHA1
+        } catch (e: Exception) {
+            throw IOException(
+                "Este dispositivo no ofrece PBKDF2WithHmacSHA256 para crear archivos .zlb cifrados.",
+                e
+            )
         }
     }
 

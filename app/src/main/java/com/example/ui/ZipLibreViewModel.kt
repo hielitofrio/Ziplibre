@@ -395,6 +395,7 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
     // ---------- EXTRACT / BROWSER FLOW ----------
 
     fun openArchiveFromUri(uri: Uri) {
+        val previousFile = _uiState.value.openedArchive?.localFile
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -408,6 +409,9 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
             }
             runCatching { engine.openArchiveFromUri(uri) }
                 .onSuccess { info ->
+                    if (previousFile != null && previousFile != info.localFile) {
+                        engine.deleteCachedOpenCopy(previousFile)
+                    }
                     _uiState.update {
                         it.copy(
                             isLoadingArchive = false,
@@ -433,6 +437,7 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
             showMessage("El archivo ya no está disponible en la caché.")
             return
         }
+        val previousFile = _uiState.value.openedArchive?.localFile
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -446,6 +451,9 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
             }
             runCatching { engine.openLocalArchive(file, null, displayName, format, password) }
                 .onSuccess { info ->
+                    if (previousFile != null && previousFile != info.localFile) {
+                        engine.deleteCachedOpenCopy(previousFile)
+                    }
                     _uiState.update {
                         it.copy(
                             isLoadingArchive = false,
@@ -462,6 +470,8 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun closeOpenedArchive() {
+        val currentFile = _uiState.value.openedArchive?.localFile
+        engine.deleteCachedOpenCopy(currentFile)
         _uiState.update {
             it.copy(
                 openedArchive = null,
@@ -471,6 +481,11 @@ class ZipLibreViewModel(application: Application) : AndroidViewModel(application
                 integrityState = IntegrityCheckState.Idle
             )
         }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        engine.deleteCachedOpenCopy(_uiState.value.openedArchive?.localFile)
     }
 
     fun navigateBrowserTo(path: String) {
